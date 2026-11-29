@@ -1,0 +1,95 @@
+# OpenEvolve configuration for Nile-Evolve (Rust 3-code IME layout discrete optimization)
+#
+# Usage (after installing openevolve and setting your LLM API key):
+#   .venv-evolve/bin/openevolve-run solver/src/algorithm.rs evolve/openevolve_evaluator.py \
+#     --config evolve/openevolve_config.yaml \
+#     --output results/openevolve_run
+#
+# Tip: All solvers are strictly single-threaded (`NILE_THREADS=1`, no `std::thread`).
+# On a 12-core Apple M2 Max, `parallel_evaluations: 5` or `6` evaluates candidates in parallel
+# without CPU contention.
+
+max_iterations: 200
+checkpoint_interval: 10
+log_level: "INFO"
+language: "rust"
+
+# Use diff-based mutations on // EVOLVE-BLOCK-START .. // EVOLVE-BLOCK-END
+diff_based_evolution: true
+max_code_length: 45000
+
+llm:
+  # Configure your preferred OpenAI-compatible endpoint & frontier reasoning/coding models.
+  # Example: Gemini / Claude / OpenAI / OpenRouter via OpenAI-compatible API.
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  models:
+    - name: "gemini-2.5-pro"
+      weight: 0.65
+    - name: "gemini-2.5-flash"
+      weight: 0.35
+  temperature: 0.75
+  top_p: 0.95
+  max_tokens: 8192
+  timeout: 180
+
+prompt:
+  include_artifacts: true
+  num_top_programs: 3
+  num_diverse_programs: 2
+  system_message: |
+    You are an expert in combinatorial optimization, metaheuristics, and high-performance Rust engineering.
+
+    PROBLEM SUMMARY:
+    - Assign 184 dynamic roots (indices 0..184) freely to 26 keys (0..25), while 26 fixed roots (184..210) stay fixed.
+    - 4,102 Chinese characters each map to a 2-key (130 chars) or 3-key (3,972 chars) sequence.
+    - Objective: MINIMIZE total exact code collisions = 4102 - unique_codes (2-code and 3-code spaces are disjoint).
+    - Theoretical unavoidable lower bound is 39 (identical raw root sequences).
+    - You are evolving `solver/src/algorithm.rs` inside `// EVOLVE-BLOCK-START` .. `// EVOLVE-BLOCK-END`.
+    - PURE Rust `std` ONLY, STRICTLY SINGLE-THREADED (no external crates, NO `std::thread`; use `crate::io::FastRng`).
+    - Strictly respect `config.time_budget_secs` (leave >= 0.15s safety margin before returning).
+
+    HIGH-LEVERAGE ALGORITHMIC DIRECTIONS TO EXPLORE:
+    1. Ultra-fast L1-cache delta evaluation:
+       - Total slots = 18,252 (`u16[18252]` = 36 KB, fits in L1 cache).
+       - Precompute flat CSR adjacency lists (`offsets` + `packed u32 entries`) and specialize for the 173 entries with repeated roots.
+       - For single-root moves, compute ALL 26 candidate key deltas in one pass over the affected entries (full best-key evaluation / Gibbs sampling / Steepest Descent / Tabu Search over all 26 keys in O(deg) instead of testing 1 random key!).
+    2. Breaking collision plateaus (Surrogate / Potential Functions):
+       - Pure collision count has flat plateaus. Explore smooth surrogates such as:
+         * quadratic bucket penalty sum(c*(c-1)/2) or weighted penalty (2-way vs 3-way vs 4-way),
+         * prefix-collision tie-breaking (2-key prefix crowding),
+         * adaptive / dynamic bucket weights (Guided Local Search / breakout local search),
+         * always track the TRUE best collision count!
+    3. Rich domain-specific neighborhoods & metaheuristics:
+       - Full 1-move Tabu Search / Late Acceptance Hill Climbing / Great Deluge / Adaptive SA with reheating.
+       - Targeted hotspot Ruin-and-Recreate (ALNS): pick the most colliding buckets or highest-hit roots, unassign/destroy 5-20 roots, and greedily/backtracking re-insert them.
+       - Kempe chains / Ejection chains / 2-root optimal swap (evaluate best key pair for 2 coupled roots) / 3-cycle swaps.
+       - Memetic Algorithm (population + Path Relinking / crossover + local search polish).
+       - Single-core Simulated Tempering / interleaved multi-replica exchange with smooth surrogate objectives.
+       - Frequency-stratified initialization (graph-coloring style placement of top-30 high-degree roots first, followed by greedy min-collision placement of remaining roots).
+    4. Use the evaluator diagnostics!
+       - If `moves_per_sec` is low, optimize memory layout and inner loops.
+       - If `stagnant_fraction` is high, strengthen diversification / perturbation / reheating / ALNS / Path Relinking.
+       - Inspect `top_avoidable_buckets` and `top_colliding_roots` to design moves that directly resolve stubborn hotspots.
+
+database:
+  population_size: 40
+  archive_size: 25
+  num_islands: 5
+  elite_selection_ratio: 0.25
+  exploration_ratio: 0.35
+  exploitation_ratio: 0.65
+  migration_interval: 15
+  migration_rate: 0.15
+  feature_dimensions:
+    - "throughput_score"
+    - "complexity"
+  feature_bins: 6
+
+evaluator:
+  timeout: 240
+  max_retries: 2
+  parallel_evaluations: 4
+  cascade_evaluation: true
+  cascade_thresholds:
+    - 0.25
+    - 0.38

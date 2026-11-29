@@ -1,0 +1,7 @@
+/solver/target/
+**/__pycache__/
+*.pyc
+.DS_Store
+.venv*/
+/results/openevolve_run/
+/results/native_evolve/
