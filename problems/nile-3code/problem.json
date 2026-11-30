@@ -2,36 +2,31 @@
   "problem": {
     "name": "nile-3code",
     "title": "你乐三码（三码汉字输入方案选重最小化）",
-    "description": "将 184 个动态字根自由分配到 26 个字母键位（a..z），26 个固定字根保持锁定，最小化 4,102 个汉字（130 个二码字 + 3,972 个三码字，二码与三码空间独立判重）的总选重数（理论不可避免下界为 39）。固定字根仅出现在 24.2% 的字中且全部位于末位，存在极强的近似 S26 键位对称性；静态 1-diff 冲突图包含 4,380 条边（26% 稠密度），是残余重码的主要来源。",
+    "description": "将全部动态字根自由分配到 26 个英文字母键位（a..z），固定字根键位锁定，最小化拆分表中全部汉字（二码与三码独立按完整编码串判重）的无权总选重数。",
     "candidateFilename": "algorithm.rs",
-    "baselineFile": "solver/src/clean_fast_baseline.rs",
-    "syncTargetFile": "solver/src/algorithm.rs",
-    "migrationInterval": 2,
     "contextFiles": [
       "PROBLEM.md",
       "solver/src/io.rs"
     ],
     "immutablePaths": [
       "problems/nile-3code/data/*",
-      "problems/nile-3code/evaluate.ts",
+      "problems/nile-3code/PROBLEM.md",
+      "problems/nile-3code/problem.json",
+      "problems/nile-3code/verify.ts",
       "problems/nile-3code/solver/src/main.rs",
       "problems/nile-3code/solver/src/io.rs",
-      "problems/nile-3code/solver/Cargo.toml",
-      "problems/nile-3code/solver/src/algorithm.rs",
-      "problems/nile-3code/solver/src/clean_fast_baseline.rs"
+      "problems/nile-3code/solver/Cargo.toml"
     ],
     "extraRules": [
-      "**纯 std 严格单核 Rust**：禁止引入外部 crate，严禁使用 `std::thread`、`thread::spawn` 或 `thread::scope`（引用线程 API 将直接判定违规）。使用 `crate::io::{FastRng, Problem, SolveConfig, SolveResult, NUM_KEYS, NUM_LEN2_SLOTS, NUM_SLOTS}`。",
+      "**纯 std 严格单核 Rust**：禁止引入外部 crate，严禁使用 `std::thread`、`thread::spawn` 或 `thread::scope`。使用 `crate::io::{FastRng, Problem, SolveConfig, SolveResult, NUM_KEYS, NUM_LEN2_SLOTS, NUM_SLOTS}`。",
       "**保留 `// EVOLVE-BLOCK-START` 与 `// EVOLVE-BLOCK-END` 标记**，导出 `pub fn solve(problem: &Problem, config: &SolveConfig) -> SolveResult`。",
-      "**严格遵守时间预算**：在 `(config.time_budget_secs - 0.15).max(0.05)` 秒前结束搜索，所有阶段时间分配必须随 `config.time_budget_secs` 平滑缩放，且不能针对短预算自测硬编码急降温。",
-      "**精确增量计分**：拆分表中有 173 个汉字在同一序列内重复出现同一动态字根（如 `了二了`、`还给给`），增量更新必须保证 100% 精确无偏差。",
-      "**诚实遥测与零警告编译**：准确统计 `iterations`、`moves_evaluated` 并定期记录 `trajectory`，确保零编译警告，注释尽量使用中文。"
+      "**严格遵守时间预算**：在 `(config.time_budget_secs - 0.15).max(0.05)` 秒前结束搜索，所有阶段时间分配必须随 `config.time_budget_secs` 平滑缩放。",
+      "**精确计分与诚实遥测**：准确统计 `iterations`、`moves_evaluated` 并定期记录 `trajectory`，确保零编译警告，注释尽量使用中文。"
     ]
   },
   "objective": {
     "metric": "mean_collisions",
     "direction": "minimize",
-    "lowerBound": 39,
     "throughputMetric": "moves_per_sec",
     "tieBreakers": [
       { "metric": "worst_collisions", "direction": "minimize" },
@@ -39,12 +34,12 @@
       { "metric": "code_lines", "direction": "minimize" }
     ],
     "displayMetrics": [
-      { "metric": "mean_collisions", "label": "4种子均值", "fmt": ".2f" },
+      { "metric": "mean_collisions", "label": "均值选重", "fmt": ".2f" },
       { "metric": "best_collisions", "label": "最优", "fmt": "d" },
       { "metric": "worst_collisions", "label": "最差", "fmt": "d" },
       { "metric": "seed_spread", "label": "极差", "fmt": "d" },
-      { "metric": "diff1_pairs", "label": "1-diff", "fmt": "d" },
-      { "metric": "top26_distinct_keys", "label": "Top26键", "fmt": "d" },
+      { "metric": "len2_collisions", "label": "二码", "fmt": "d" },
+      { "metric": "len3_collisions", "label": "三码", "fmt": "d" },
       { "metric": "moves_per_sec", "label": "吞吐(步/秒)", "fmt": ",.0f" },
       { "metric": "stagnant_fraction", "label": "停滞率", "fmt": "pct" }
     ]
@@ -53,17 +48,14 @@
     "codeLength": {
       "min": 2,
       "max": 3,
-      "disjointByLength": true,
-      "notes": "130 个二码字 (动态, 固定) + 3,972 个三码字 (动态, 动态, 动态/固定)；去重 39 条相同原始序列后仅 4,063 条唯一序列，18,252 个编码槽可常驻 CPU L1 Cache；75.8% 的条目不含固定字根，固定字根全部在末位。"
+      "disjointByLength": true
     },
     "alphabetSize": 26,
-    "corpusSize": 4102,
     "decisionVariables": [
       {
         "kind": "element_key_mapping",
         "name": "dyn_root_keys",
-        "description": "184 个动态字根自由映射到 26 个字母键位 a..z（26 个固定字根锁定在末位，仅构成弱锚定）。",
-        "coupledWith": []
+        "description": "将动态字根自由映射到 26 个英文字母键位 a..z，固定字根键位不可变。"
       }
     ],
     "objectives": [
@@ -72,20 +64,19 @@
         "name": "total_collisions",
         "weight": 1.0,
         "weighted": false,
-        "description": "4,102 个汉字的无权精确总选重数（理论不可避免下界为 39；静态 1-diff 冲突图有 4,380 条边，是核心瓶颈）。"
+        "description": "拆分表中全部汉字的无权精确总选重数。"
       }
     ],
     "constraints": [
-      "26 个固定字根键位锁定",
-      "单键字根数量无上下限约束",
-      "60 秒墙钟预算内严格单核串行 Rust 求解",
-      "代码行数软上限 2,200 行、硬上限 3,500 行（严禁堆砌缝合怪）"
+      "固定字根键位不可修改",
+      "单键字根数无上下限约束",
+      "严格单核串行 Rust 求解"
     ]
   },
-  "evaluator": {
+  "verifier": {
     "command": [
       "node",
-      "{problem_dir}/evaluate.ts",
+      "{problem_dir}/verify.ts",
       "--algorithm",
       "{candidate}",
       "--time-budget",
@@ -99,15 +90,15 @@
       "--save-mapping",
       "{artifact_out}"
     ],
-    "selfTestCommand": "node {problem_dir}/evaluate.ts --algorithm {candidate} --time-budget {self_test_budget} --seeds {seeds} --threads 1",
-    "stage1Budget": 12.0,
+    "selfTestCommand": "node {problem_dir}/verify.ts --algorithm {candidate} --time-budget {self_test_budget} --seeds {seeds} --threads 1",
+    "stage1Budget": 10.0,
     "stage1Seeds": "101,202",
-    "stage1PruneRatio": 1.25,
-    "stage1PruneAbsMargin": 25.0,
+    "stage1PruneRatio": 1.35,
+    "stage1PruneAbsMargin": 30.0,
     "fullBudget": 60.0,
     "fullSeeds": "101,202,303,404",
-    "selfTestBudget": 12.0,
-    "maxEvalConcurrency": 5,
+    "selfTestBudget": 10.0,
+    "maxEvalConcurrency": 4,
     "artifactFilename": "best_mapping.txt"
   },
   "policy": {
@@ -120,136 +111,6 @@
     "requiredMarkers": [
       "EVOLVE-BLOCK-START",
       "EVOLVE-BLOCK-END"
-    ],
-    "codeLineSoftLimit": 2200,
-    "codeLineHardLimit": 3500
-  },
-  "mapElites": {
-    "axes": [
-      {
-        "metric": "code_lines",
-        "label": "代码紧凑度",
-        "thresholds": [900, 1600, 2400],
-        "bucketNames": ["c0_compact(<900)", "c1_clean(900-1600)", "c2_medium(1600-2400)", "c3_heavy(>2400)"]
-      },
-      {
-        "metric": "seed_spread",
-        "label": "跨种子稳定性",
-        "thresholds": [2.5, 5.5],
-        "bucketNames": ["v0_rock_solid(<=2)", "v1_moderate(3-5)", "v2_noisy(>=6)"]
-      }
     ]
-  },
-  "coachingRules": [
-    {
-      "metric": "diff1_pairs",
-      "op": ">=",
-      "threshold": 20,
-      "message": "**静态 1-diff 冲突占比过高（{value} 对）**：仅 1 位字根不同的静态冲突边占了残余重码的一半以上！建议显式利用 1-diff 加权冲突图 + 固定字根禁色表做分层着色初始化、动态加权退火或定向拆解高频枢纽同键冲突。"
-    },
-    {
-      "metric": "top26_distinct_keys",
-      "op": "<=",
-      "threshold": 23,
-      "message": "**高频枢纽挤键（前 26 高频字根仅占 {value}/26 键）**：多个高度数字根被迫共用同一键位，造成大量 1-diff 顽固重码。请优先在初始化或大扰动时将 Top-26 枢纽字根尽量摊开到不同键位。"
-    },
-    {
-      "metric": "seed_spread",
-      "op": ">=",
-      "threshold": 5,
-      "message": "**跨种子方差过大（4 种子极差 = {value}）**：说明算法强依赖初始落入的宏观盆地运气。建议引入连续减半漏斗筛选（Successive Halving）或匈牙利对齐的跨盆地 Memetic 交叉来显著压缩方差与均值。"
-    },
-    {
-      "metric": "stagnant_fraction",
-      "op": ">=",
-      "threshold": 0.35,
-      "message": "**高停滞率（{value_pct}%）**：陷入深层玻璃态局部最优。请增强真正跨盆地逃逸能力（如 2-Key/3-Key 整键簇重划分、匈牙利对齐交叉、GLS 动态重码槽加权或深度弹射链）。"
-    },
-    {
-      "metric": "stagnant_fraction",
-      "op": "<=",
-      "threshold": 0.05,
-      "message": "**截止前仍在下降（停滞率 {value_pct}%）**：搜索仍在有效推进，提升 L1 缓存扫描吞吐或精简无效分支可直接换取更低选重。"
-    },
-    {
-      "metric": "len2_avoidable",
-      "op": ">",
-      "threshold": 0,
-      "message": "**二码仍存在 {value} 个可避免选重**：二码最大团 <= 17，可在末段或搜索中用轻量二码优先权重将其压至 0。"
-    }
-  ],
-  "islands": [
-    {
-      "slug": "hungarian_memetic",
-      "title": "岛 0：匈牙利 S26 对齐 + 跨盆地 Memetic 交叉与路径重连",
-      "paradigm": "26x26 匈牙利最大权二分匹配键位对齐 + 跨盆地共识交叉 / Path Relinking + S26 整键置换",
-      "mission": "突破玻璃态孤立盆地天花板！75.8% 的汉字不含固定字根且固定字根全在末位，不同盆地间的优秀解其实是近似键位重标号关系。先用 26x26 匈牙利算法把两个高质量精英解的动态字根划分对齐，再执行骨架共识交叉与引导路径重连，并配合 S26 2-key/3-key 整键互换快速重新适配末位固定字根。",
-      "keyIdeas": [
-        "实现轻量精确的 26x26 匈牙利算法（~60 行纯 Rust），按加权共键度矩阵把精英解 B 的键位标签对齐到精英解 A。",
-        "对齐后保留两解共识的动态字根分组，对分歧字根做冲突感知交叉或贪心 Path Relinking，再用快速全 26 键局搜深化。",
-        "周期性执行 S26 整键置换（交换 2 个键上的全部动态字根，或 3-cycle 键轮换），仅需重算受 24.2% 固定字根影响的条目，高效重新对齐末位固定锚点！",
-        "保持代码简洁清晰（< 2,000 行），避免堆砌与 Memetic 无关的冗余算子。"
-      ]
-    },
-    {
-      "slug": "diff1_hierarchical",
-      "title": "岛 1：静态 1-diff 冲突图分层着色 + 高频枢纽摊开",
-      "paradigm": "显式静态 1-diff 加权冲突图着色（TabuCol/DSATUR）+ 固定字根禁色表 + 动态 1-diff 权重退火",
-      "mission": "直击残余重码中占一半以上的 1-diff 静态冲突边！显式提取 4,380 条静态 1-diff 动态-动态冲突边与 451 对动态-固定禁色对，先在 1-diff 图上构造高质量骨架（将 Top-26 高频枢纽尽量摊开到 25~26 个不同键），再平滑退火进入完整三码目标与深度 Tabu/GLS 精修。",
-      "keyIdeas": [
-        "预处理阶段构造精确的 1-diff 加权邻接表（仅在序列恰 1 位不同时建边）和 184x26 动态-固定禁色惩罚矩阵。",
-        "阶段一（极快骨架生成）：用加权 1-diff TabuCol / 退火生成多个高质量 1-diff 骨架（目标把 Top-26 高频字根分散到 25~26 个键，1-diff 边冲突压到 ~17~22），筛出最优骨架转入完整三码优化。",
-        "阶段二：在完整三码全 26 键扫描中叠加平滑退火的 1-diff 额外权重 + 平方桶能量，周期性回到精确选重做深层 Tabu/GLS 收敛。",
-        "代码精炼模块化（< 2,000 行），不照搬冗长 ALNS 模板。"
-      ]
-    },
-    {
-      "slug": "halving_funnel_gls",
-      "title": "岛 2：连续减半漏斗筛选（Successive Halving）+ 极致紧凑 Tabu/GLS",
-      "paradigm": "16~32 路连续减半宏观盆地漏斗筛选 + L1 极速全 26 键 Reactive Tabu 与 Max-Utility GLS",
-      "mission": "彻底压低跨种子方差与 4 种子均值！抛弃盲目的 4 起点固定切片，采用多级 Successive Halving 漏斗（如 24 -> 8 -> 3 -> 1 逐轮淘汰弱盆地）确保每次运行都能稳定落入顶级深谷，再把剩余预算集中倾注于极致干净高速的 L1 常驻全 26 键 Reactive Tabu + 动态 GLS。",
-      "keyIdeas": [
-        "设计随 `time_budget_secs` 自适应的 Successive Halving 漏斗（例如 60s 下：24 路极速初筛 -> 8 路中度降温 -> 3 路深度退火 -> 冠军 1 路全力 Tabu/GLS 冲刺）。",
-        "把 L1 全 26 键扫描器压榨到极致干净与高速（如平铺位切片或紧密对齐连续槽访问，避免复杂多份镜像状态同步开销）。",
-        "用带周期衰减的 Max-Utility GLS 惩罚与自适应禁忌长度打破残余重码僵局，末段补一次干净的冲突字根 26x26 精确扫描。",
-        "坚持极简高吞吐哲学（目标 1,000~1,800 行）。"
-      ]
-    },
-    {
-      "slug": "cluster_exact_alns",
-      "title": "岛 3：2-Key / 3-Key 整键簇精确重划分 + 热点破坏重建",
-      "paradigm": "整键簇（2~3 键全部 15~25 个字根）受限子问题精确/束搜索重划分 + 轻量热点 ALNS",
-      "mission": "将单次跳坑尺度从零散微调跃升为整键簇级结构重组！选取当前重码最密集的 2 个或 3 个键，将该 2~3 键上的全部动态字根整体拆出，用受限 2-色/3-色精确分支定界（Branch-and-Bound）或高宽束搜索（Beam Search）进行联合重划分，直接解开高频枢纽同键死结。",
-      "keyIdeas": [
-        "实现专门的 2-Key 整键重划分器：对选中的 2 个高冲突键（共约 12~18 个动态字根），将其自由分配在这 2 个键（或扩展到 3 个键）之间，用 MRV 排序 + 增量剪枝的分支定界/束搜索求近似最优重划分。",
-        "搭配极简热点破坏-重建（仅保留 2~3 个 A/B 实测有效的破坏算子：重码桶簇破坏、高冲突枢纽邻居破坏），坚决砍掉花哨低效算子。",
-        "每次大邻域重组后用极速全 26 键最陡下降 + 短期禁忌精修，以 LAHC 或 RRT 准则接受。",
-        "严控代码规模在 2,000 行以内，保证高指令缓存命中率。"
-      ]
-    },
-    {
-      "slug": "ejection_tempering",
-      "title": "岛 4：深度冲突弹射链 + 3-字根星形精确枚举 + 平滑代理模拟回火",
-      "paradigm": "深度 2~6 冲突弹射链 + 精确 26x26 双字根/3-字根星形搜索 + 单核平滑势能模拟回火",
-      "mission": "探索完全不同于 ALNS 的纯轨迹深搜范式：用零开销整数平滑势能（精确选重 + 二次桶能量 + 二码惩罚）驱动单核多温度模拟回火突破平坦高原，并配合深度冲突弹射链与强耦合 2/3 字根精确枚举直接击穿顽固重码。",
-      "keyIdeas": [
-        "整数平滑势能 `E = W1 * coll + W2 * sum(c*(c-1)/2) + W3 * len2_coll`（全整数 O(1) 增量更新），在单核内轮转 4~6 个温度/权重副本并定期按 Metropolis 准则交换状态。",
-        "冲突弹射链：从活跃重码桶出发移动字根 r，若产生新重码则沿阻塞字顺势弹射另一动态字根（深度 2~6），提交整条链上最优前缀。",
-        "对高冲突字根及其最紧密 1~2 个耦合邻居执行精确 26x26 联合扫描和受限 3-字根星形精确寻优。",
-        "代码精炼干净（< 2,000 行），无臃肿多套并行数据结构。"
-      ]
-    }
-  ],
-  "synthesis": [
-    {
-      "slug": "hybrid_aligned_funnel",
-      "title": "终极跨岛融合 A：漏斗筛选 + 对齐交叉 + 最强精修引擎",
-      "mission": "综合各岛在 4 种子正式评测中表现最强的正交突破（例如高速 L1 全 26 键内核 + Successive Halving 盆地漏斗 / 1-diff 骨架 / 匈牙利对齐交叉 / 整键簇重划分），构建一套结构清晰、低方差、代码严格控制在 2,800 行以内的统一求解器。"
-    },
-    {
-      "slug": "lean_ablation_champion",
-      "title": "终极跨岛融合 B：精简消融冠军（极致简洁与低方差重铸）",
-      "mission": "专门对抗代码膨胀！系统审视所有供体，只提取经同预算 A/B 实测净收益最高的 2~3 个核心组件，果断删除其余重叠或边际收益微弱的算子，重铸为 < 2,000 行、高指令缓存命中、4 种子均值最低且极差极小的标杆求解器。"
-    }
-  ]
+  }
 }

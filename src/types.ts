@@ -1,6 +1,7 @@
-/** Core type definitions for the problem-agnostic multi-island evolution framework. */
+/** libchai-evolve v3 核心类型定义（问题定义与求解手段解耦 + 元演化 + 自适应代数） */
 
 export type Direction = "minimize" | "maximize";
+export type EvolutionMode = "fixed" | "adaptive";
 
 export type ImeVariableKind =
   | "element_key_mapping"
@@ -13,7 +14,6 @@ export interface ImeDecisionVariable {
   kind: ImeVariableKind;
   name: string;
   description: string;
-  /** Names of other decision variables coupled with this one (e.g. split_choice <-> element_key_mapping). */
   coupledWith?: string[];
 }
 
@@ -55,7 +55,7 @@ export interface TieBreaker {
 export interface DisplayMetric {
   metric: string;
   label: string;
-  /** Formats: ".2f" | ".3f" | ",.0f" | "d" | "pct" */
+  /** 格式化方式：".2f" | ".3f" | ",.0f" | "d" | "pct" */
   fmt?: string;
 }
 
@@ -66,7 +66,6 @@ export interface ObjectiveConfig {
   displayMetrics: DisplayMetric[];
   lowerBound?: number;
   upperBound?: number;
-  /** Optional metric used to pick high-throughput migration/synthesis donors. */
   throughputMetric?: string;
 }
 
@@ -89,16 +88,15 @@ export interface PolicyConfig {
   forbiddenPatterns: string[];
   commentPrefix?: string;
   requiredMarkers: string[];
-  /** 代码行数软上限：超过后教练规则提示精简重构 */
+  /** 问题级覆盖（可选，通常由框架级默认反膨胀上限控制） */
   codeLineSoftLimit?: number;
-  /** 代码行数硬上限：超过后直接拒绝，防止缝合怪代码膨胀 */
   codeLineHardLimit?: number;
 }
 
-export interface EvaluatorConfig {
-  /** Command tokens supporting placeholders: {problem_dir}, {root_dir}, {candidate}, {budget}, {seeds}, {json_out}, {artifact_out}. */
+export interface VerifierConfig {
+  /** 验证命令模板，支持占位符：{problem_dir}, {root_dir}, {candidate}, {budget}, {seeds}, {json_out}, {artifact_out} */
   command: string[];
-  /** Human-readable command shown to agents for quick self-testing. */
+  /** 供 Agent 自测运行的命令模板 */
   selfTestCommand: string;
   stage1Budget: number;
   stage1Seeds: string;
@@ -112,6 +110,8 @@ export interface EvaluatorConfig {
   extraVars: Record<string, string>;
 }
 
+export type IslandMode = "explore" | "deepen" | "simplify" | "refresh";
+
 export interface IslandSpec {
   idx: number;
   slug: string;
@@ -119,6 +119,9 @@ export interface IslandSpec {
   paradigm: string;
   mission: string;
   keyIdeas: string[];
+  /** 元演化元数据：岛屿生成代数与当前任务模式 */
+  bornAtGen?: number;
+  mode?: IslandMode;
 }
 
 export interface SynthesisSpec {
@@ -127,22 +130,27 @@ export interface SynthesisSpec {
   mission: string;
 }
 
+/**
+ * 极简问题契约：只描述「问题是什么」与「如何客观验解」。
+ * baselineFile / islands / coachingRules / synthesisVariants 均为可选，
+ * 缺省时完全由框架的 Scout + Bootstrap + Meta-Director Agent 从零动态生成并演化。
+ */
 export interface ProblemConfig {
   name: string;
   title: string;
   description: string;
   problemDir: string;
   candidateFilename: string;
-  baselineFile: string;
-  syncTargetFile: string;
+  /** 可选参考基线文件；省略时由 Phase 0 Bootstrap Agent 从零构建 */
+  baselineFile?: string;
+  /** 可选冠军同步目标路径 */
+  syncTargetFile?: string;
   contextFiles: string[];
   immutablePaths: string[];
   extraRules: string[];
-  /** 跨岛迁移间隔代数（默认 2，即每 2 代迁移一次，保留各岛独立演化窗口防止过早趋同） */
-  migrationInterval: number;
   objective: ObjectiveConfig;
   ime?: ImeProblemSpec;
-  evaluator: EvaluatorConfig;
+  verifier: VerifierConfig;
   policy: PolicyConfig;
   mapElitesAxes: MapElitesAxis[];
   coachingRules: CoachingRule[];
@@ -155,6 +163,9 @@ export interface EvalReport {
   stage?: string;
   error?: string;
   metrics?: Record<string, number>;
+  /** 可选按随机种子拆分的主指标值，用于配对统计显著性检验 */
+  seed_scores?: Record<string, number>;
+  runs?: Array<Record<string, unknown>>;
   summary?: string;
   [key: string]: unknown;
 }
@@ -178,21 +189,67 @@ export interface Individual {
   agentNotes: string;
   primaryMetric: number | null;
   metrics: Record<string, number>;
+  seedScores: Record<string, number>;
   codeLines: number;
   diagnosticsSummary: string;
+  /** Agent 自建诊断脚本（run_dir/tools/diagnose.ts）产生的补充解剖文本 */
+  customDiagnostics: string;
   evalJsonPath: string;
   artifactPath: string;
   createdAt: string;
+}
+
+export interface HypothesisItem {
+  id: string;
+  title: string;
+  rationale: string;
+  priority: "high" | "medium" | "low";
+  status: "pending" | "active" | "validated" | "falsified";
+  notes?: string;
+}
+
+export type MetaDecisionKind = "continue" | "refresh" | "stop_to_synthesis";
+
+export interface GenerationAudit {
+  generation: number;
+  prevBestPrimary: number | null;
+  newBestPrimary: number | null;
+  primaryImproved: boolean;
+  pairedSeedWins: number;
+  pairedSeedTotal: number;
+  paretoExpanded: boolean;
+  newParetoIds: string[];
+  stagnantStreak: number;
+  refreshCount: number;
+  noveltyAssessment: "high" | "medium" | "low";
+  noveltyScore: number;
+  metaDecision: MetaDecisionKind;
+  finalDecision: MetaDecisionKind;
+  reason: string;
+  updatedAt: string;
 }
 
 export interface RunSettings {
   runName: string;
   problem: string;
   baselineOverride?: string;
+  zeroBaseline: boolean;
+  mode: EvolutionMode;
   numIslands: number;
+  /** fixed 模式下的目标代数；adaptive 模式下作为安全上限（maxGenerations） */
   generations: number;
+  minGenerations: number;
+  maxGenerations: number;
+  refreshPatience: number;
+  stopPatience: number;
+  maxRefreshes: number;
+  improvementEpsilon: number;
+  migrationInterval: number;
+  codeLineSoftLimit: number;
+  codeLineHardLimit: number;
   defaultAgent: string;
   islandAgents: string[];
+  metaAgent: string;
   synthesisAgent: string;
   agentsSummary: string;
   agentSelfTestBudget: number;
@@ -201,7 +258,7 @@ export interface RunSettings {
   evalSeeds: string;
   maxEvalConcurrency: number;
   includeSynthesisPhase: boolean;
-  numSynthesisVariants?: number;
+  numSynthesisVariants: number;
   recordToLedger: boolean;
   syncBestToTarget: boolean;
 }
@@ -211,9 +268,18 @@ export interface PersistedState {
   problemName: string;
   config: RunSettings;
   specs: IslandSpec[];
+  retiredSpecs: Array<IslandSpec & { retiredAtGen: number; reason: string }>;
+  hypothesesBacklog: HypothesisItem[];
+  scoutCompleted: boolean;
+  bootstrapCompleted: boolean;
   baselineId: string | null;
   completedGenerations: number;
+  stagnantStreak: number;
+  refreshCount: number;
+  stoppedEarly: boolean;
+  stopReason: string;
   synthesisCompleted: boolean;
+  audits: GenerationAudit[];
   individuals: Record<string, Individual>;
 }
 

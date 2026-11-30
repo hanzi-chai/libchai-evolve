@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** libchai-evolve 命令行入口（汉字输入方案多岛 Agent 演化框架，纯 TypeScript）。 */
+/** libchai-evolve v3 命令行入口（方案无关自适应多岛元演化框架，纯 TypeScript）。 */
 
 import fs from "node:fs";
 import path from "node:path";
@@ -7,73 +7,99 @@ import { parseArgs } from "node:util";
 import { IslandDB } from "./archive.ts";
 import { AgentRegistry, CLIBatchRunner } from "./backends.ts";
 import {
+  finishBootstrap,
   finishGeneration,
+  finishMetaDirector,
+  finishScout,
   finishSynthesis,
   initOrResumeRun,
+  planBootstrap,
   planGeneration,
+  planMetaDirector,
+  planScout,
   planSynthesis,
   runEvolutionWithCLI,
 } from "./engine.ts";
 import { listProblems, loadProblem } from "./problem.ts";
-import type { PersistedState } from "./types.ts";
+import type { EvolutionMode, PersistedState } from "./types.ts";
 
 function printHelp(): void {
-  console.log(`libchai-evolve — 汉字输入方案多岛 Agent 演化框架（TypeScript）
+  console.log(`libchai-evolve v3 — 汉字输入方案自适应多岛元演化框架（TypeScript）
 
 用法:
   node src/cli.ts <命令> [选项]
 
 子命令:
-  list-problems                 列出 problems/ 下所有已注册的输入方案优化问题
+  list-problems                 列出 problems/ 下所有已注册的问题定义
   list-agents                   列出 agents.json / agents.ts 中配置的 Agent 后端
   check-agent <preset>          检查指定 Agent 后端是否已安装并就绪
-  run [选项]                    使用 CLI Agent 启动或续跑多岛演化
+  run [选项]                    使用 CLI Agent 启动或续跑元演化
   report <run_dir>              重新生成并打印某次运行的 EVOLUTION_REPORT.md
-  promote <run_dir>             将某次运行的冠军代码同步到问题目标文件
+  promote <run_dir>             将某次运行的冠军代码同步到问题 syncTargetFile
   step <action> [选项]          面向外部编排器（如 antigravity/workflow.py）的机读步进协议
 
 常用 \`run\` 选项:
   -p, --problem <name|dir>      问题名称（problems/ 下目录名）或问题目录路径（必填）
-  -a, --agent <preset>          Agent 预设名（claude | codex | dsh | custom）
+      --mode <adaptive|fixed>   演化模式：adaptive（默认，自适应停滞/换血/收敛）或 fixed（固定代数）
+  -i, --islands <N>             并行岛屿数（默认 4，由 Scout Agent 自主规划）
+  -g, --generations <G>         fixed 模式的目标代数（传入且未指定 --mode 时自动采用 fixed 模式）
+      --min-generations <M>     adaptive 模式下允许最早收敛停止的最小代数（默认 2）
+      --max-generations <M>     adaptive 模式下的最大安全代数上限（默认 8）
+      --refresh-patience <K>    连续多少代无统计显著进展触发强制范式换血（默认 2）
+      --stop-patience <K>       换血后连续多少代无进展且新颖度低则自适应收敛（默认 2）
+      --max-refreshes <R>       单次运行最多允许的强制范式换血次数（默认 1）
+      --epsilon <val>           主目标显著进步的最小绝对阈值（默认 0.25）
+      --migration-interval <K>  跨岛迁入间隔代数（默认 2，避免过早趋同）
+      --line-soft-limit <N>     反膨胀代码行数软上限（默认 2200）
+      --line-hard-limit <N>     反膨胀代码行数硬上限，超出直接拒收（默认 3500）
+      --zero-baseline           强制忽略问题参考基线，由 Phase 0B 从零构建初始求解器
+      --baseline <file>         指定外部参考基线路径（相对于问题目录）
+  -a, --agent <preset>          默认 Agent 预设名（claude | codex | dsh | custom）
       --island-agents <csv>     按岛指定异构 Agent（如 claude,codex,dsh）
+      --meta-agent <name>       Scout 与 Meta-Director 使用的 Agent 预设
       --synthesis-agent <name>  最终跨岛融合阶段使用的 Agent 预设
-  -i, --islands <N>             并行岛屿数（默认使用 problem.json 全部岛屿）
-  -g, --generations <G>         演化代数（默认 3）
       --run-name <name>         自定义运行目录名（保存于 results/<problem>/）
       --resume <run_dir>        断点续跑已有运行目录（支持跨 Agent 续跑）
-      --baseline <file>         覆盖起始基线文件路径（相对于问题目录）
-      --self-test-budget <sec>  覆盖 Agent 内部自测时间预算
+      --self-test-budget <sec>  覆盖 Agent 配对 A/B 自测时间预算
       --stage1-budget <sec>     覆盖级联第一阶段快筛预算（0 表示关闭）
-      --full-budget <sec>       覆盖正式评测时间预算
-      --seeds <csv>             覆盖正式评测随机种子列表（如 101,202）
+      --full-budget <sec>       覆盖官方正式验证时间预算
+      --seeds <csv>             覆盖官方正式验证随机种子列表（如 101,202,303,404）
       --agent-concurrency <N>   最大并行 Agent 进程数（默认 5）
-      --eval-concurrency <N>    最大并行评测进程数
-      --synthesis-variants <N>  跨岛融合候选变体数量
+      --eval-concurrency <N>    最大并行验证进程数
+      --synthesis-variants <N>  最终融合候选变体数量（默认 2）
       --agents-config <path>    自定义 agents.json 或 agents.ts 路径
       --no-synthesis            跳过最终跨岛融合阶段
       --no-ledger               不写入 results/<problem>/experiments.tsv 台账
-      --no-sync                 不自动将冠军代码写回问题 syncTargetFile
+      --sync-best               将冠军代码自动写回问题 syncTargetFile（默认关闭）
 `);
+}
+
+function parseMode(val?: string): EvolutionMode | undefined {
+  if (!val) return undefined;
+  if (val === "fixed" || val === "adaptive") return val;
+  throw new Error(`非法演化模式 --mode=${val}，仅支持 fixed 或 adaptive`);
 }
 
 async function cmdListProblems(): Promise<number> {
   const problems = await listProblems();
   if (problems.length === 0) {
-    console.log("No problems found under problems/.");
+    console.log("problems/ 目录下暂未找到任何问题定义。");
     return 0;
   }
-  console.log(`${"NAME".padEnd(20)} ${"OBJECTIVE".padEnd(26)} ${"ISLANDS".padEnd(8)} TITLE`);
-  console.log("-".repeat(86));
+  console.log(`${"问题名".padEnd(18)} ${"主目标".padEnd(26)} ${"预置基线".padEnd(8)} ${"预置岛屿".padEnd(8)} 标题`);
+  console.log("-".repeat(92));
   for (const p of problems) {
     const obj = `${p.objective.direction} ${p.objective.metric}`;
-    console.log(`${p.name.padEnd(20)} ${obj.padEnd(26)} ${String(p.islands.length).padEnd(8)} ${p.title}`);
+    const hasBase = p.baselineFile ? "有" : "无(零启动)";
+    const islStr = p.islands.length > 0 ? String(p.islands.length) : "动态(Scout)";
+    console.log(`${p.name.padEnd(18)} ${obj.padEnd(26)} ${hasBase.padEnd(10)} ${islStr.padEnd(12)} ${p.title}`);
   }
   return 0;
 }
 
 async function cmdListAgents(agentsConfig?: string): Promise<number> {
   const reg = await AgentRegistry.load(agentsConfig);
-  console.log(`Agent config: ${reg.configPath} (default=${reg.defaultAgent})`);
+  console.log(`Agent 配置文件: ${reg.configPath}（默认=${reg.defaultAgent}）`);
   console.log(`${"PRESET".padEnd(18)} ${"TYPE".padEnd(14)} ${"STATUS".padEnd(8)} DETAILS`);
   console.log("-".repeat(92));
   for (const [name, backend] of Object.entries(reg.backends)) {
@@ -97,11 +123,23 @@ async function cmdRun(argv: string[]): Promise<number> {
     args: argv,
     options: {
       problem: { type: "string", short: "p" },
+      mode: { type: "string" },
       agent: { type: "string", short: "a" },
       "island-agents": { type: "string" },
+      "meta-agent": { type: "string" },
       "synthesis-agent": { type: "string" },
       islands: { type: "string", short: "i" },
       generations: { type: "string", short: "g" },
+      "min-generations": { type: "string" },
+      "max-generations": { type: "string" },
+      "refresh-patience": { type: "string" },
+      "stop-patience": { type: "string" },
+      "max-refreshes": { type: "string" },
+      epsilon: { type: "string" },
+      "migration-interval": { type: "string" },
+      "line-soft-limit": { type: "string" },
+      "line-hard-limit": { type: "string" },
+      "zero-baseline": { type: "boolean" },
       "run-name": { type: "string" },
       resume: { type: "string" },
       baseline: { type: "string" },
@@ -115,12 +153,13 @@ async function cmdRun(argv: string[]): Promise<number> {
       "agents-config": { type: "string" },
       "no-synthesis": { type: "boolean" },
       "no-ledger": { type: "boolean" },
+      "sync-best": { type: "boolean" },
       "no-sync": { type: "boolean" },
     },
   });
 
   if (!values.problem) {
-    throw new Error("Missing required option: --problem <name|dir>");
+    throw new Error("缺少必填参数：--problem <name|dir>");
   }
   const problem = await loadProblem(values.problem);
   const reg = await AgentRegistry.load(values["agents-config"]);
@@ -129,27 +168,44 @@ async function cmdRun(argv: string[]): Promise<number> {
   const islandAgents = values["island-agents"]
     ? values["island-agents"].split(",").map((s) => s.trim()).filter(Boolean)
     : [];
+  const metaAgent = values["meta-agent"] || defaultAgent;
   const synthesisAgent = values["synthesis-agent"] || defaultAgent;
 
   const toCheck = new Set(islandAgents.length > 0 ? islandAgents : [defaultAgent]);
+  toCheck.add(metaAgent);
   if (!values["no-synthesis"]) toCheck.add(synthesisAgent);
   for (const name of toCheck) {
     const b = reg.get(name);
     const { ok, message } = b.checkHealth();
-    if (!ok) throw new Error(`Agent preset '${name}' is not ready: ${message}`);
+    if (!ok) throw new Error(`Agent 预设 '${name}' 未就绪：${message}`);
   }
 
-  const runner = new CLIBatchRunner(reg, values["agent-concurrency"] ? Number(values["agent-concurrency"]) : 5);
+  const runner = new CLIBatchRunner(
+    reg,
+    values["agent-concurrency"] ? Number(values["agent-concurrency"]) : 5,
+  );
   const db = await runEvolutionWithCLI(
     {
       problem,
       runName: values["run-name"],
       resumeDir: values.resume,
       baselineOverride: values.baseline,
+      zeroBaseline: Boolean(values["zero-baseline"]),
+      mode: parseMode(values.mode),
       numIslands: values.islands ? Number(values.islands) : undefined,
-      generations: values.generations ? Number(values.generations) : 3,
+      generations: values.generations ? Number(values.generations) : undefined,
+      minGenerations: values["min-generations"] ? Number(values["min-generations"]) : undefined,
+      maxGenerations: values["max-generations"] ? Number(values["max-generations"]) : undefined,
+      refreshPatience: values["refresh-patience"] ? Number(values["refresh-patience"]) : undefined,
+      stopPatience: values["stop-patience"] ? Number(values["stop-patience"]) : undefined,
+      maxRefreshes: values["max-refreshes"] ? Number(values["max-refreshes"]) : undefined,
+      improvementEpsilon: values.epsilon ? Number(values.epsilon) : undefined,
+      migrationInterval: values["migration-interval"] ? Number(values["migration-interval"]) : undefined,
+      codeLineSoftLimit: values["line-soft-limit"] ? Number(values["line-soft-limit"]) : undefined,
+      codeLineHardLimit: values["line-hard-limit"] ? Number(values["line-hard-limit"]) : undefined,
       defaultAgent,
       islandAgents,
+      metaAgent,
       synthesisAgent,
       agentSelfTestBudget: values["self-test-budget"] ? Number(values["self-test-budget"]) : undefined,
       evalStage1Budget: values["stage1-budget"] ? Number(values["stage1-budget"]) : undefined,
@@ -159,22 +215,24 @@ async function cmdRun(argv: string[]): Promise<number> {
       includeSynthesisPhase: !values["no-synthesis"],
       numSynthesisVariants: values["synthesis-variants"] ? Number(values["synthesis-variants"]) : undefined,
       recordToLedger: !values["no-ledger"],
-      syncBestToTarget: !values["no-sync"],
+      syncBestToTarget: Boolean(values["sync-best"]) && !values["no-sync"],
     },
     runner,
   );
 
   const champ = db.globalBest();
   console.log("\n================================================================");
-  console.log(`Evolution Complete — Problem: ${problem.name}`);
-  console.log(`Run Dir:   ${db.runDir}`);
-  console.log(`Report:    ${db.reportPath}`);
-  if (db.baseline()?.valid) console.log(`Baseline:  ${db.formatBriefMetrics(db.baseline()!)}`);
+  console.log(`Meta-Evolve 演化完成 — 问题: ${problem.name}（模式: ${db.config.mode}）`);
+  console.log(`运行目录:  ${db.runDir}`);
+  console.log(`演化报告:  ${db.reportPath}`);
+  console.log(`已完成代数: ${db.completedGenerations} / 上限 ${db.config.maxGenerations} | 换血次数: ${db.refreshCount}`);
+  if (db.stoppedEarly) console.log(`自适应停止: ${db.stopReason}`);
+  if (db.baseline()?.valid) console.log(`初始基线:  ${db.formatBriefMetrics(db.baseline()!)}`);
   if (champ?.valid) {
     console.log(
-      `Champion:  ${champ.id} (${champ.agentName}) | ${champ.algorithmName} | ${db.formatBriefMetrics(champ)}`,
+      `全局冠军:  ${champ.id} (${champ.agentName}) | ${champ.algorithmName} | ${db.formatBriefMetrics(champ)}`,
     );
-    console.log(`Best Code: ${path.join(db.runDir, "champion", `best_${problem.candidateFilename}`)}`);
+    console.log(`冠军代码:  ${path.join(db.runDir, "champion", `best_${problem.candidateFilename}`)}`);
   }
   console.log("================================================================");
   return 0;
@@ -193,7 +251,7 @@ async function cmdReport(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: { problem: { type: "string", short: "p" } },
   });
-  if (!positionals[0]) throw new Error("Usage: report <run_dir> [--problem <name>]");
+  if (!positionals[0]) throw new Error("用法：report <run_dir> [--problem <name>]");
   const db = await loadDbFromRunDir(positionals[0], values.problem);
   const rp = db.writeMarkdownReport();
   process.stdout.write(fs.readFileSync(rp, "utf-8"));
@@ -206,24 +264,27 @@ async function cmdPromote(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: { problem: { type: "string", short: "p" } },
   });
-  if (!positionals[0]) throw new Error("Usage: promote <run_dir> [--problem <name>]");
+  if (!positionals[0]) throw new Error("用法：promote <run_dir> [--problem <name>]");
   const db = await loadDbFromRunDir(positionals[0], values.problem);
+  if (!db.problem.syncTargetFile) {
+    console.error("该问题未配置 syncTargetFile，冠军代码已保存在 run_dir/champion/ 下。");
+    return 1;
+  }
   const champ = db.syncChampionFiles(true);
   if (!champ) {
-    console.error("No valid champion found in run.");
+    console.error("本次运行中未找到有效冠军。");
     return 1;
   }
   console.log(
-    `Promoted ${champ.id} (${champ.algorithmName}, ${db.formatBriefMetrics(champ)}) -> ${db.problem.syncTargetFile}`,
+    `已同步冠军 ${champ.id}（${champ.algorithmName}，${db.formatBriefMetrics(champ)}）-> ${db.problem.syncTargetFile}`,
   );
   return 0;
 }
 
-/** Machine-readable step subcommands used by `antigravity/workflow.py` (and any external orchestrator). */
+/** 面向外部编排器（antigravity/workflow.py 等）的机读步进协议：日志走 stderr，纯 JSON 走 stdout */
 async function cmdStep(argv: string[]): Promise<number> {
   const action = argv[0];
   const rest = argv.slice(1);
-  // Send human logs to stderr so stdout is strictly clean JSON!
   const logErr = (msg: string) => console.error(msg);
 
   if (action === "init") {
@@ -231,12 +292,24 @@ async function cmdStep(argv: string[]): Promise<number> {
       args: rest,
       options: {
         problem: { type: "string", short: "p" },
+        mode: { type: "string" },
         "run-name": { type: "string" },
         resume: { type: "string" },
         baseline: { type: "string" },
+        "zero-baseline": { type: "boolean" },
         islands: { type: "string" },
         generations: { type: "string" },
+        "min-generations": { type: "string" },
+        "max-generations": { type: "string" },
+        "refresh-patience": { type: "string" },
+        "stop-patience": { type: "string" },
+        "max-refreshes": { type: "string" },
+        epsilon: { type: "string" },
+        "migration-interval": { type: "string" },
+        "line-soft-limit": { type: "string" },
+        "line-hard-limit": { type: "string" },
         agent: { type: "string" },
+        "meta-agent": { type: "string" },
         "self-test-budget": { type: "string" },
         "stage1-budget": { type: "string" },
         "full-budget": { type: "string" },
@@ -245,20 +318,33 @@ async function cmdStep(argv: string[]): Promise<number> {
         "synthesis-variants": { type: "string" },
         "no-synthesis": { type: "boolean" },
         "no-ledger": { type: "boolean" },
+        "sync-best": { type: "boolean" },
         "no-sync": { type: "boolean" },
       },
     });
-    if (!values.problem) throw new Error("step init requires --problem");
+    if (!values.problem) throw new Error("step init 缺少 --problem");
     const problem = await loadProblem(values.problem);
     const db = await initOrResumeRun(
       {
         problem,
+        mode: parseMode(values.mode),
         runName: values["run-name"],
         resumeDir: values.resume,
         baselineOverride: values.baseline,
+        zeroBaseline: Boolean(values["zero-baseline"]),
         numIslands: values.islands ? Number(values.islands) : undefined,
-        generations: values.generations ? Number(values.generations) : 3,
+        generations: values.generations ? Number(values.generations) : undefined,
+        minGenerations: values["min-generations"] ? Number(values["min-generations"]) : undefined,
+        maxGenerations: values["max-generations"] ? Number(values["max-generations"]) : undefined,
+        refreshPatience: values["refresh-patience"] ? Number(values["refresh-patience"]) : undefined,
+        stopPatience: values["stop-patience"] ? Number(values["stop-patience"]) : undefined,
+        maxRefreshes: values["max-refreshes"] ? Number(values["max-refreshes"]) : undefined,
+        improvementEpsilon: values.epsilon ? Number(values.epsilon) : undefined,
+        migrationInterval: values["migration-interval"] ? Number(values["migration-interval"]) : undefined,
+        codeLineSoftLimit: values["line-soft-limit"] ? Number(values["line-soft-limit"]) : undefined,
+        codeLineHardLimit: values["line-hard-limit"] ? Number(values["line-hard-limit"]) : undefined,
         defaultAgent: values.agent || "antigravity",
+        metaAgent: values["meta-agent"] || values.agent || "antigravity",
         synthesisAgent: values.agent || "antigravity",
         agentSelfTestBudget: values["self-test-budget"] ? Number(values["self-test-budget"]) : undefined,
         evalStage1Budget: values["stage1-budget"] ? Number(values["stage1-budget"]) : undefined,
@@ -268,11 +354,10 @@ async function cmdStep(argv: string[]): Promise<number> {
         includeSynthesisPhase: !values["no-synthesis"],
         numSynthesisVariants: values["synthesis-variants"] ? Number(values["synthesis-variants"]) : undefined,
         recordToLedger: !values["no-ledger"],
-        syncBestToTarget: !values["no-sync"],
+        syncBestToTarget: Boolean(values["sync-best"]) && !values["no-sync"],
       },
       logErr,
     );
-    const base = db.baseline();
     console.log(
       JSON.stringify({
         runDir: db.runDir,
@@ -280,11 +365,87 @@ async function cmdStep(argv: string[]): Promise<number> {
         statePath: db.statePath,
         problemName: db.problem.name,
         candidateFilename: db.problem.candidateFilename,
+        mode: db.config.mode,
+        scoutCompleted: db.scoutCompleted,
+        bootstrapCompleted: db.bootstrapCompleted,
         completedGenerations: db.completedGenerations,
-        totalGenerations: db.config.generations,
+        generations: db.config.generations,
+        maxGenerations: db.config.maxGenerations,
+        stoppedEarly: db.stoppedEarly,
         synthesisCompleted: db.synthesisCompleted,
         includeSynthesisPhase: db.config.includeSynthesisPhase,
-        baselineSummary: base ? db.formatBriefMetrics(base) : "",
+      }),
+    );
+    return 0;
+  }
+
+  if (action === "plan-scout") {
+    const { values } = parseArgs({
+      args: rest,
+      options: { "run-dir": { type: "string" }, "inline-json": { type: "boolean" } },
+    });
+    if (!values["run-dir"]) throw new Error("step plan-scout 缺少 --run-dir");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const batch = planScout(db, () => Boolean(values["inline-json"]), logErr);
+    console.log(
+      JSON.stringify(
+        batch
+          ? { phaseLabel: batch.phaseLabel, tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t) }
+          : { phaseLabel: "", tasks: [] },
+      ),
+    );
+    return 0;
+  }
+
+  if (action === "finish-scout") {
+    const { values } = parseArgs({
+      args: rest,
+      options: { "run-dir": { type: "string" } },
+    });
+    if (!values["run-dir"]) throw new Error("step finish-scout 缺少 --run-dir");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const specs = finishScout(db, logErr);
+    console.log(
+      JSON.stringify({
+        islandsCount: specs.length,
+        islandSlugs: specs.map((s) => s.slug),
+        hypothesesCount: db.hypothesesBacklog.length,
+      }),
+    );
+    return 0;
+  }
+
+  if (action === "plan-bootstrap") {
+    const { values } = parseArgs({
+      args: rest,
+      options: { "run-dir": { type: "string" }, "inline-json": { type: "boolean" } },
+    });
+    if (!values["run-dir"]) throw new Error("step plan-bootstrap 缺少 --run-dir");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const batch = planBootstrap(db, () => Boolean(values["inline-json"]), logErr);
+    console.log(
+      JSON.stringify(
+        batch
+          ? { phaseLabel: batch.phaseLabel, tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t) }
+          : { phaseLabel: "", tasks: [] },
+      ),
+    );
+    return 0;
+  }
+
+  if (action === "finish-bootstrap") {
+    const { values } = parseArgs({
+      args: rest,
+      options: { "run-dir": { type: "string" } },
+    });
+    if (!values["run-dir"]) throw new Error("step finish-bootstrap 缺少 --run-dir");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const base = await finishBootstrap(db, logErr);
+    console.log(
+      JSON.stringify({
+        baselineId: base.id,
+        valid: base.valid,
+        baselineSummary: db.formatBriefMetrics(base),
       }),
     );
     return 0;
@@ -299,7 +460,7 @@ async function cmdStep(argv: string[]): Promise<number> {
         "inline-json": { type: "boolean" },
       },
     });
-    if (!values["run-dir"] || !values.gen) throw new Error("step plan-gen requires --run-dir and --gen");
+    if (!values["run-dir"] || !values.gen) throw new Error("step plan-gen 缺少 --run-dir 或 --gen");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const batch = planGeneration(db, Number(values.gen), () => Boolean(values["inline-json"]), logErr);
     console.log(
@@ -316,7 +477,7 @@ async function cmdStep(argv: string[]): Promise<number> {
       args: rest,
       options: { "run-dir": { type: "string" }, gen: { type: "string" } },
     });
-    if (!values["run-dir"] || !values.gen) throw new Error("step finish-gen requires --run-dir and --gen");
+    if (!values["run-dir"] || !values.gen) throw new Error("step finish-gen 缺少 --run-dir 或 --gen");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const champ = await finishGeneration(db, Number(values.gen), logErr);
     console.log(
@@ -329,12 +490,45 @@ async function cmdStep(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (action === "plan-meta") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "run-dir": { type: "string" },
+        gen: { type: "string" },
+        "inline-json": { type: "boolean" },
+      },
+    });
+    if (!values["run-dir"] || !values.gen) throw new Error("step plan-meta 缺少 --run-dir 或 --gen");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const batch = planMetaDirector(db, Number(values.gen), () => Boolean(values["inline-json"]), logErr);
+    console.log(
+      JSON.stringify({
+        phaseLabel: batch.phaseLabel,
+        tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t),
+      }),
+    );
+    return 0;
+  }
+
+  if (action === "finish-meta") {
+    const { values } = parseArgs({
+      args: rest,
+      options: { "run-dir": { type: "string" }, gen: { type: "string" } },
+    });
+    if (!values["run-dir"] || !values.gen) throw new Error("step finish-meta 缺少 --run-dir 或 --gen");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const res = finishMetaDirector(db, Number(values.gen), logErr);
+    console.log(JSON.stringify(res));
+    return 0;
+  }
+
   if (action === "plan-synthesis") {
     const { values } = parseArgs({
       args: rest,
       options: { "run-dir": { type: "string" }, "inline-json": { type: "boolean" } },
     });
-    if (!values["run-dir"]) throw new Error("step plan-synthesis requires --run-dir");
+    if (!values["run-dir"]) throw new Error("step plan-synthesis 缺少 --run-dir");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const batch = planSynthesis(db, () => Boolean(values["inline-json"]), logErr);
     console.log(
@@ -352,7 +546,7 @@ async function cmdStep(argv: string[]): Promise<number> {
       args: rest,
       options: { "run-dir": { type: "string" } },
     });
-    if (!values["run-dir"]) throw new Error("step finish-synthesis requires --run-dir");
+    if (!values["run-dir"]) throw new Error("step finish-synthesis 缺少 --run-dir");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const champ = await finishSynthesis(db, logErr);
     console.log(
@@ -367,7 +561,7 @@ async function cmdStep(argv: string[]): Promise<number> {
     return 0;
   }
 
-  throw new Error(`Unknown step action: ${action}`);
+  throw new Error(`未知的 step 动作：${action}`);
 }
 
 async function main(): Promise<number> {
@@ -390,7 +584,7 @@ async function main(): Promise<number> {
       allowPositionals: true,
       options: { "agents-config": { type: "string" } },
     });
-    if (!positionals[0]) throw new Error("Usage: check-agent <preset>");
+    if (!positionals[0]) throw new Error("用法：check-agent <preset>");
     return await cmdCheckAgent(positionals[0], values["agents-config"]);
   }
   if (cmd === "run") return await cmdRun(rest);
@@ -398,7 +592,7 @@ async function main(): Promise<number> {
   if (cmd === "promote") return await cmdPromote(rest);
   if (cmd === "step") return await cmdStep(rest);
 
-  console.error(`Unknown command: ${cmd}`);
+  console.error(`未知命令：${cmd}`);
   printHelp();
   return 1;
 }
@@ -406,6 +600,6 @@ async function main(): Promise<number> {
 main()
   .then((code) => process.exit(code))
   .catch((err) => {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`错误: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   });

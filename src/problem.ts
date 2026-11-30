@@ -1,4 +1,4 @@
-/** Problem loader (`problem.json` or `problem.ts`), policy checks, and declarative coaching engine. */
+/** 极简问题加载器（支持 problem.json / problem.ts）、客观合规策略检查与框架默认 MAP-Elites 轴 */
 
 import fs from "node:fs";
 import path from "node:path";
@@ -16,11 +16,39 @@ import type {
 } from "./types.ts";
 import { PROBLEMS_DIR, ROOT_DIR, renderTemplate } from "./utils.ts";
 
-export function isObjectiveBetter(
-  direction: Direction,
-  a: number,
-  b: number,
-): boolean {
+/** 方案无关的默认 MAP-Elites 行为轴（代码紧凑度 × 跨种子稳定性） */
+export const DEFAULT_MAP_ELITES_AXES: MapElitesAxis[] = [
+  {
+    metric: "code_lines",
+    label: "代码紧凑度",
+    thresholds: [900, 1600, 2400],
+    bucketNames: ["c0_compact(<900)", "c1_clean(900-1600)", "c2_medium(1600-2400)", "c3_heavy(>2400)"],
+  },
+  {
+    metric: "seed_spread",
+    label: "跨种子稳定性",
+    thresholds: [2.5, 5.5],
+    bucketNames: ["v0_stable(<=2)", "v1_moderate(3-5)", "v2_noisy(>=6)"],
+  },
+];
+
+/** 方案无关的默认最终融合变体：正交融合 + 精简消融 */
+export const DEFAULT_SYNTHESIS_VARIANTS: SynthesisSpec[] = [
+  {
+    slug: "hybrid_orthogonal",
+    title: "终极融合 A：正交优势引擎综合",
+    mission:
+      "综合各岛屿在正式多种子验证中经过证明的互补优势（如最快的无损评估内核 + 最强的结构探索与跳坑机制），构建清晰紧凑、跨种子低方差的统一求解器。",
+  },
+  {
+    slug: "lean_ablation",
+    title: "终极融合 B：极简消融与低方差重铸",
+    mission:
+      "专门对抗代码膨胀与算子堆砌！审视所有供体，只保留经同预算配对 A/B 实测具有显著净收益的核心机制，彻底删除低效或重叠代码，重铸为极致简洁、高缓存命中、低方差的标杆实现。",
+  },
+];
+
+export function isObjectiveBetter(direction: Direction, a: number, b: number): boolean {
   return direction === "minimize" ? a < b : a > b;
 }
 
@@ -36,47 +64,25 @@ export function classifyMapElitesAxis(axis: MapElitesAxis, val: number | undefin
   return axis.bucketNames[axis.bucketNames.length - 1];
 }
 
-export function getIslandSpecs(problem: ProblemConfig, numIslands?: number): IslandSpec[] {
-  const n = numIslands ?? problem.islands.length;
-  if (n <= 0) throw new Error("numIslands must be >= 1");
-  if (problem.islands.length === 0) {
-    throw new Error(`Problem '${problem.name}' defines no islands in its problem config`);
-  }
-  const out: IslandSpec[] = [];
-  for (let i = 0; i < n; i++) {
-    const base = problem.islands[i % problem.islands.length];
-    if (i < problem.islands.length) {
-      out.push({ ...base, idx: i });
-    } else {
-      const v = Math.floor(i / problem.islands.length) + 1;
-      const suffix = base.title.includes(": ") ? base.title.split(": ").slice(1).join(": ") : base.title;
-      out.push({
-        idx: i,
-        slug: `${base.slug}_v${v}`,
-        title: `Island ${i}: ${suffix} (Variant ${v})`,
-        paradigm: base.paradigm,
-        mission: base.mission,
-        keyIdeas: [...base.keyIdeas],
-      });
-    }
-  }
-  return out;
-}
-
-export function checkCandidatePolicy(problem: ProblemConfig, candidatePath: string): string | null {
+export function checkCandidatePolicy(
+  problem: ProblemConfig,
+  candidatePath: string,
+  frameworkHardLineLimit?: number,
+): string | null {
   if (!fs.existsSync(candidatePath)) {
-    return `Candidate file not found: ${candidatePath}`;
+    return `找不到候选文件：${candidatePath}`;
   }
   const text = fs.readFileSync(candidatePath, "utf-8");
-  if (problem.policy.codeLineHardLimit && problem.policy.codeLineHardLimit > 0) {
+  const hardLimit = problem.policy.codeLineHardLimit ?? frameworkHardLineLimit;
+  if (hardLimit && hardLimit > 0) {
     const lineCount = text ? text.split("\n").length : 0;
-    if (lineCount > problem.policy.codeLineHardLimit) {
-      return `候选代码超过行数硬上限（${lineCount} > ${problem.policy.codeLineHardLimit} 行），请精简并删除冗余算子后再提交`;
+    if (lineCount > hardLimit) {
+      return `候选代码超过行数硬上限（${lineCount} > ${hardLimit} 行），请精简重构并删去低效冗余代码后再提交`;
     }
   }
   for (const marker of problem.policy.requiredMarkers) {
     if (!text.includes(marker)) {
-      return `Candidate missing required marker: ${JSON.stringify(marker)}`;
+      return `候选代码缺少必需标记：${JSON.stringify(marker)}`;
     }
   }
   if (problem.policy.forbiddenPatterns.length > 0) {
@@ -92,14 +98,14 @@ export function checkCandidatePolicy(problem: ProblemConfig, candidatePath: stri
       : text;
     for (const pat of problem.policy.forbiddenPatterns) {
       if (stripped.includes(pat)) {
-        return `Candidate violates policy (forbidden pattern: ${JSON.stringify(pat)})`;
+        return `候选代码违反合规约束（包含禁止模式：${JSON.stringify(pat)}）`;
       }
     }
   }
   return null;
 }
 
-export function renderEvalCommand(
+export function renderVerifierCommand(
   problem: ProblemConfig,
   opts: {
     candidate: string;
@@ -117,9 +123,9 @@ export function renderEvalCommand(
     seeds: opts.seeds,
     json_out: opts.jsonOut,
     artifact_out: opts.artifactOut ?? "",
-    ...problem.evaluator.extraVars,
+    ...problem.verifier.extraVars,
   };
-  const raw = problem.evaluator.command;
+  const raw = problem.verifier.command;
   const cmd: string[] = [];
   for (let i = 0; i < raw.length; i++) {
     const tok = raw[i];
@@ -139,6 +145,7 @@ export function renderSelfTestCommand(
   problem: ProblemConfig,
   candidatePath: string,
   selfTestBudget: number,
+  seedsOverride?: string,
 ): string {
   const vars: Record<string, string> = {
     problem_dir: problem.problemDir,
@@ -146,10 +153,10 @@ export function renderSelfTestCommand(
     candidate: candidatePath,
     self_test_budget: String(selfTestBudget),
     budget: String(selfTestBudget),
-    seeds: problem.evaluator.stage1Seeds,
-    ...problem.evaluator.extraVars,
+    seeds: seedsOverride ?? problem.verifier.stage1Seeds,
+    ...problem.verifier.extraVars,
   };
-  return renderTemplate(problem.evaluator.selfTestCommand, vars);
+  return renderTemplate(problem.verifier.selfTestCommand, vars);
 }
 
 export function evaluateCoachingRules(
@@ -222,11 +229,10 @@ export function resolveProblemDir(problemRef: string): string {
     return path.resolve(underProblems);
   }
   throw new Error(
-    `Problem '${problemRef}' not found. Expected a directory containing problem.json or problem.ts under ${PROBLEMS_DIR}.`,
+    `未找到问题 '${problemRef}'。请在 ${PROBLEMS_DIR} 下提供包含 problem.json 或 problem.ts 的问题目录。`,
   );
 }
 
-/** Helper for typed TypeScript problem definitions (`export default defineProblem({...})`). */
 export function defineProblem<T>(spec: T): T {
   return spec;
 }
@@ -246,12 +252,14 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
 
   const pSec = raw.problem ?? raw;
   const objSec = raw.objective;
-  const evSec = raw.evaluator;
+  const evSec = raw.verifier ?? raw.evaluator;
   const polSec = raw.policy ?? {};
   const meAxesRaw = raw.mapElites?.axes ?? [];
 
-  const baselineRel: string = pSec.baselineFile;
-  const syncRel: string = pSec.syncTargetFile ?? baselineRel;
+  const baselineFile = pSec.baselineFile ? path.resolve(pdir, String(pSec.baselineFile)) : undefined;
+  const syncTargetFile = pSec.syncTargetFile
+    ? path.resolve(pdir, String(pSec.syncTargetFile))
+    : baselineFile;
 
   const tieBreakers: TieBreaker[] = (objSec.tieBreakers ?? []).map((tb: any) => ({
     metric: String(tb.metric),
@@ -263,21 +271,22 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     fmt: dm.fmt ?? ".2f",
   }));
 
-  const mapElitesAxes: MapElitesAxis[] = meAxesRaw.map((ax: any) => {
-    const thresholds = (ax.thresholds as number[]).map(Number);
-    const bucketNames = (ax.bucketNames as string[]).map(String);
-    if (bucketNames.length !== thresholds.length + 1) {
-      throw new Error(
-        `MAP-Elites axis '${ax.metric}': bucketNames must have thresholds.length + 1 items`,
-      );
-    }
-    return {
-      metric: String(ax.metric),
-      label: String(ax.label ?? ax.metric),
-      thresholds,
-      bucketNames,
-    };
-  });
+  const mapElitesAxes: MapElitesAxis[] =
+    meAxesRaw.length > 0
+      ? meAxesRaw.map((ax: any) => {
+          const thresholds = (ax.thresholds as number[]).map(Number);
+          const bucketNames = (ax.bucketNames as string[]).map(String);
+          if (bucketNames.length !== thresholds.length + 1) {
+            throw new Error(`MAP-Elites 轴 '${ax.metric}' 的 bucketNames 数量必须等于 thresholds + 1`);
+          }
+          return {
+            metric: String(ax.metric),
+            label: String(ax.label ?? ax.metric),
+            thresholds,
+            bucketNames,
+          };
+        })
+      : DEFAULT_MAP_ELITES_AXES;
 
   const coachingRules: CoachingRule[] = (raw.coachingRules ?? []).map((cr: any) => ({
     metric: String(cr.metric),
@@ -295,13 +304,18 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     paradigm: String(isl.paradigm),
     mission: String(isl.mission),
     keyIdeas: (isl.keyIdeas ?? []).map(String),
+    bornAtGen: 0,
+    mode: "explore",
   }));
 
-  const synthesisVariants: SynthesisSpec[] = (raw.synthesis ?? []).map((sv: any) => ({
-    slug: String(sv.slug),
-    title: String(sv.title),
-    mission: String(sv.mission),
-  }));
+  const synthesisVariants: SynthesisSpec[] =
+    Array.isArray(raw.synthesis) && raw.synthesis.length > 0
+      ? raw.synthesis.map((sv: any) => ({
+          slug: String(sv.slug),
+          title: String(sv.title),
+          mission: String(sv.mission),
+        }))
+      : DEFAULT_SYNTHESIS_VARIANTS;
 
   const ime: ImeProblemSpec | undefined = raw.ime
     ? {
@@ -339,12 +353,11 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     description: String(pSec.description ?? ""),
     problemDir: pdir,
     candidateFilename: String(pSec.candidateFilename),
-    baselineFile: path.resolve(pdir, baselineRel),
-    syncTargetFile: path.resolve(pdir, syncRel),
+    baselineFile,
+    syncTargetFile,
     contextFiles: (pSec.contextFiles ?? []).map((cf: string) => path.resolve(pdir, cf)),
     immutablePaths: (pSec.immutablePaths ?? []).map(String),
     extraRules: (pSec.extraRules ?? []).map(String),
-    migrationInterval: Math.max(1, Number(pSec.migrationInterval ?? raw.migrationInterval ?? 2)),
     objective: {
       metric: String(objSec.metric),
       direction: (objSec.direction ?? "minimize") as Direction,
@@ -355,17 +368,17 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
       throughputMetric: objSec.throughputMetric ? String(objSec.throughputMetric) : undefined,
     },
     ime,
-    evaluator: {
+    verifier: {
       command: (evSec.command as string[]).map(String),
       selfTestCommand: String(evSec.selfTestCommand),
-      stage1Budget: Number(evSec.stage1Budget ?? 0),
-      stage1Seeds: String(evSec.stage1Seeds ?? "101"),
-      stage1PruneRatio: Number(evSec.stage1PruneRatio ?? 1.5),
-      stage1PruneAbsMargin: Number(evSec.stage1PruneAbsMargin ?? 0),
+      stage1Budget: Number(evSec.stage1Budget ?? 10),
+      stage1Seeds: String(evSec.stage1Seeds ?? "101,202"),
+      stage1PruneRatio: Number(evSec.stage1PruneRatio ?? 1.35),
+      stage1PruneAbsMargin: Number(evSec.stage1PruneAbsMargin ?? 30),
       fullBudget: Number(evSec.fullBudget ?? 60),
-      fullSeeds: String(evSec.fullSeeds ?? "101,202"),
-      selfTestBudget: Number(evSec.selfTestBudget ?? 5),
-      maxEvalConcurrency: Number(evSec.maxEvalConcurrency ?? 4),
+      fullSeeds: String(evSec.fullSeeds ?? "101,202,303,404"),
+      selfTestBudget: Number(evSec.selfTestBudget ?? 10),
+      maxEvalConcurrency: Number(evSec.maxEvalConcurrency ?? 5),
       artifactFilename: evSec.artifactFilename ? String(evSec.artifactFilename) : undefined,
       extraVars: Object.fromEntries(
         Object.entries(evSec.extraVars ?? {}).map(([k, v]) => [String(k), String(v)]),

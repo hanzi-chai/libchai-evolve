@@ -1,31 +1,43 @@
-/** Problem-agnostic Cascade Evaluator (Stage 1 quick screen -> Full official eval). */
+/**
+ * 方案无关的官方级联验证器 + Agent 自建诊断工具执行器（严格物理隔离）：
+ * - 唯一裁判权归属不可变的官方 verify 脚本；
+ * - 官方验证通过后，最佳努力运行 `run_dir/tools/diagnose.ts <artifact>` 收集补充解剖（失败绝不影响官方评分）。
+ */
 
 import fs from "node:fs";
 import path from "node:path";
 import type { IslandDB } from "./archive.ts";
-import { checkCandidatePolicy, renderEvalCommand } from "./problem.ts";
+import { checkCandidatePolicy, renderVerifierCommand } from "./problem.ts";
 import type { EvalReport, Individual, ProblemConfig } from "./types.ts";
-import { RESULTS_DIR, Semaphore, ensureDir, readJsonIfExists, runSubprocess, writeJsonAtomic } from "./utils.ts";
+import {
+  RESULTS_DIR,
+  Semaphore,
+  ensureDir,
+  readJsonIfExists,
+  runSubprocess,
+  writeJsonAtomic,
+} from "./utils.ts";
 
-export async function runProblemEvaluator(opts: {
+export async function runOfficialVerifier(opts: {
   problem: ProblemConfig;
   candidatePath: string;
   budget: number;
   seeds: string;
   jsonOut: string;
   artifactOut: string | null;
+  frameworkHardLineLimit?: number;
   sem: Semaphore;
 }): Promise<{ report: EvalReport; summary: string }> {
-  const { problem, candidatePath, budget, seeds, jsonOut, artifactOut, sem } = opts;
+  const { problem, candidatePath, budget, seeds, jsonOut, artifactOut, frameworkHardLineLimit, sem } = opts;
 
-  const policyErr = checkCandidatePolicy(problem, candidatePath);
+  const policyErr = checkCandidatePolicy(problem, candidatePath, frameworkHardLineLimit);
   if (policyErr !== null) {
     const errReport: EvalReport = { valid: false, stage: "policy", error: policyErr };
     writeJsonAtomic(jsonOut, errReport);
     return { report: errReport, summary: `[INVALID - policy]\nError: ${policyErr}` };
   }
 
-  const cmd = renderEvalCommand(problem, {
+  const cmd = renderVerifierCommand(problem, {
     candidate: candidatePath,
     budget,
     seeds,
@@ -49,7 +61,7 @@ export async function runProblemEvaluator(opts: {
     report = {
       valid: false,
       stage: "subprocess",
-      error: `Evaluator exited ${res.code} without writing ${path.basename(jsonOut)}. stderr=${res.stderr.trim().slice(0, 400)}`,
+      error: `验证器退出码 ${res.code} 且未写出 ${path.basename(jsonOut)}。stderr=${res.stderr.trim().slice(0, 400)}`,
     };
     writeJsonAtomic(jsonOut, report);
   }
@@ -58,13 +70,29 @@ export async function runProblemEvaluator(opts: {
   return { report, summary };
 }
 
+/** 最佳努力运行 Agent 自建诊断脚本 `run_dir/tools/diagnose.ts <artifact>`，只做辅助剖析，绝不影响官方分数。 */
+export async function runCustomDiagnoseTool(
+  db: IslandDB,
+  artifactPath: string | null,
+): Promise<string> {
+  if (!artifactPath || !fs.existsSync(artifactPath)) return "";
+  if (!fs.existsSync(db.diagnoseToolPath)) return "";
+  const res = await runSubprocess({
+    cmd: ["node", db.diagnoseToolPath, artifactPath],
+    cwd: db.problem.problemDir,
+    timeoutSecs: 15,
+  });
+  if (res.code !== 0 || res.timedOut) return "";
+  return res.stdout.trim().slice(0, 3000);
+}
+
 function shouldPruneStage1(
   problem: ProblemConfig,
   s1Val: number,
   baselineS1Val: number | null,
 ): { pruned: boolean; reason: string } {
   if (baselineS1Val === null) return { pruned: false, reason: "" };
-  const ev = problem.evaluator;
+  const ev = problem.verifier;
   if (problem.objective.direction === "minimize") {
     const cutoff = Math.max(
       baselineS1Val * ev.stage1PruneRatio,
@@ -73,7 +101,7 @@ function shouldPruneStage1(
     if (s1Val > cutoff) {
       return {
         pruned: true,
-        reason: `${problem.objective.metric}=${s1Val.toFixed(2)} > stage1 cutoff ${cutoff.toFixed(2)}`,
+        reason: `${problem.objective.metric}=${s1Val.toFixed(2)} > 快筛阈值 ${cutoff.toFixed(2)}`,
       };
     }
   } else {
@@ -82,7 +110,7 @@ function shouldPruneStage1(
     if (s1Val < cutoff) {
       return {
         pruned: true,
-        reason: `${problem.objective.metric}=${s1Val.toFixed(2)} < stage1 cutoff ${cutoff.toFixed(2)}`,
+        reason: `${problem.objective.metric}=${s1Val.toFixed(2)} < 快筛阈值 ${cutoff.toFixed(2)}`,
       };
     }
   }
@@ -115,19 +143,20 @@ export async function evaluateBatchCascade(opts: {
 
   if (useStage1) {
     log(
-      `Cascade Stage 1 (${cfg.evalStage1Budget}s, seeds=${problem.evaluator.stage1Seeds}) screening ${candidates.length} candidate(s)...`,
+      `级联 Stage 1 快筛（${cfg.evalStage1Budget}s, seeds=${problem.verifier.stage1Seeds}）检验 ${candidates.length} 个候选...`,
     );
     const s1Results = await Promise.all(
       candidates.map(async (ind) => {
         const cdir = path.dirname(ind.codePath);
         const s1Json = path.join(cdir, "eval_stage1.json");
-        const { report, summary } = await runProblemEvaluator({
+        const { report, summary } = await runOfficialVerifier({
           problem,
           candidatePath: ind.codePath,
           budget: cfg.evalStage1Budget,
-          seeds: problem.evaluator.stage1Seeds,
+          seeds: problem.verifier.stage1Seeds,
           jsonOut: s1Json,
           artifactOut: null,
+          frameworkHardLineLimit: cfg.codeLineHardLimit,
           sem,
         });
         return { ind, report, summary, s1Json };
@@ -139,7 +168,7 @@ export async function evaluateBatchCascade(opts: {
         ind.stage1Passed = false;
         db.populateFromEvalReport(ind, report, summary, s1Json, null);
         db.add(ind);
-        log(`  [Stage1 FAIL] ${ind.id}: ${ind.error.slice(0, 140)}`);
+        log(`  [Stage1 失败] ${ind.id}: ${ind.error.slice(0, 140)}`);
         continue;
       }
       const mName = problem.objective.metric;
@@ -153,17 +182,17 @@ export async function evaluateBatchCascade(opts: {
         ind.stage1Passed = false;
         db.populateFromEvalReport(
           ind,
-          { ...report, valid: false, error: `Pruned at Stage 1: ${reason}` },
+          { ...report, valid: false, error: `Stage 1 剪枝淘汰：${reason}` },
           summary,
           s1Json,
           null,
         );
         db.add(ind);
-        log(`  [Stage1 PRUNED] ${ind.id}: ${reason}`);
+        log(`  [Stage1 淘汰] ${ind.id}: ${reason}`);
       } else {
         ind.stage1Passed = true;
         survivors.push(ind);
-        log(`  [Stage1 PASS] ${ind.id}: ${mName}=${Number.isFinite(s1Val) ? s1Val.toFixed(2) : "?"}`);
+        log(`  [Stage1 通过] ${ind.id}: ${mName}=${Number.isFinite(s1Val) ? s1Val.toFixed(2) : "?"}`);
       }
     }
   } else {
@@ -172,46 +201,51 @@ export async function evaluateBatchCascade(opts: {
   }
 
   if (survivors.length === 0) {
-    log("No candidates survived Stage 1.");
+    log("本批无候选通过 Stage 1 快筛。");
     return;
   }
 
   log(
-    `Official Full Eval (budget=${cfg.evalFullBudget}s, seeds=${cfg.evalSeeds}, concurrency=${cfg.maxEvalConcurrency}) on ${survivors.length} candidate(s)...`,
+    `官方正式验证（budget=${cfg.evalFullBudget}s, seeds=${cfg.evalSeeds}, 并发=${cfg.maxEvalConcurrency}）评估 ${survivors.length} 个候选...`,
   );
 
   const fullResults = await Promise.all(
     survivors.map(async (ind) => {
       const cdir = path.dirname(ind.codePath);
       const fullJson = path.join(cdir, "eval_full.json");
-      const artOut = problem.evaluator.artifactFilename
-        ? path.join(cdir, problem.evaluator.artifactFilename)
+      const artOut = problem.verifier.artifactFilename
+        ? path.join(cdir, problem.verifier.artifactFilename)
         : null;
-      const { report, summary } = await runProblemEvaluator({
+      const { report, summary } = await runOfficialVerifier({
         problem,
         candidatePath: ind.codePath,
         budget: cfg.evalFullBudget,
         seeds: cfg.evalSeeds,
         jsonOut: fullJson,
         artifactOut: artOut,
+        frameworkHardLineLimit: cfg.codeLineHardLimit,
         sem,
       });
-      return { ind, report, summary, fullJson, artOut };
+      const customDiag = report.valid ? await runCustomDiagnoseTool(db, artOut) : "";
+      if (customDiag) {
+        fs.writeFileSync(path.join(cdir, "custom_diagnose.txt"), customDiag + "\n", "utf-8");
+      }
+      return { ind, report, summary, fullJson, artOut, customDiag };
     }),
   );
 
-  for (const { ind, report, summary, fullJson, artOut } of fullResults) {
-    db.populateFromEvalReport(ind, report, summary, fullJson, artOut);
+  for (const { ind, report, summary, fullJson, artOut, customDiag } of fullResults) {
+    db.populateFromEvalReport(ind, report, summary, fullJson, artOut, customDiag);
     db.add(ind);
     if (ind.valid) {
       log(
-        `  [OFFICIAL] ${ind.id} [${ind.agentName}] (${ind.algorithmName || ind.islandSlug}): ${db.formatBriefMetrics(ind)}`,
+        `  [正式通过] ${ind.id} [${ind.agentName}]（${ind.algorithmName || ind.islandSlug}）: ${db.formatBriefMetrics(ind)}`,
       );
       if (cfg.recordToLedger) {
         db.recordToProblemLedger(ind, problemResultsDir);
       }
     } else {
-      log(`  [OFFICIAL FAIL] ${ind.id}: ${ind.error.slice(0, 160)}`);
+      log(`  [正式失败] ${ind.id}: ${ind.error.slice(0, 160)}`);
     }
   }
 
