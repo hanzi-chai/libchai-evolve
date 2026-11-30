@@ -163,6 +163,12 @@ export class IslandDB {
       return { parent, migrant: null, reason: "initial_divergence" };
     }
 
+    // 控制跨岛迁移间隔，避免每代强行迁移导致全岛过早趋同
+    const interval = Math.max(1, this.problem.migrationInterval);
+    if (interval > 1 && (nextGen - 1) % interval !== 0) {
+      return { parent, migrant: null, reason: "independent_island_deepening" };
+    }
+
     const otherChamps: Individual[] = [];
     for (let j = 0; j < n; j++) {
       if (j === islandIdx) continue;
@@ -173,41 +179,38 @@ export class IslandDB {
       return { parent, migrant: null, reason: "no_other_island_champion" };
     }
 
-    if (nextGen % 2 === 0) {
-      const offset = Math.max(1, Math.floor(nextGen / 2) % n);
-      let neighbor = (islandIdx + offset) % n;
-      if (neighbor === islandIdx) neighbor = (islandIdx + 1) % n;
+    // 轮次计算：禁止把唯一全局第一广播给所有岛，交替采用环形邻岛与 MAP-Elites 多样性精英抽样
+    const migrationRound = Math.max(1, Math.floor((nextGen - 1) / interval));
+    if (migrationRound % 2 === 1) {
+      const offset = ((migrationRound - 1) % (n - 1)) + 1;
+      const neighbor = (islandIdx + offset) % n;
       const ringDonor = this.islandBest(neighbor);
       if (ringDonor) {
         return { parent, migrant: ringDonor, reason: `ring_migration_from_island_${neighbor}` };
       }
     }
 
-    otherChamps.sort((a, b) => this.compareIndividuals(a, b));
-    const bestOther = otherChamps[0];
-
-    const tm = this.problem.objective.throughputMetric;
-    if (tm && parent) {
-      const fastestOther = otherChamps.reduce((acc, cur) =>
-        (cur.metrics[tm] ?? 0) > (acc.metrics[tm] ?? 0) ? cur : acc,
-      );
-      if (
-        this.compareIndividuals(parent, bestOther) <= 0 &&
-        (fastestOther.metrics[tm] ?? 0) > (parent.metrics[tm] ?? 0) * 1.4 &&
-        fastestOther.id !== parent.id
-      ) {
-        return {
-          parent,
-          migrant: fastestOther,
-          reason: `throughput_elite_migration_from_island_${fastestOther.islandIdx}`,
-        };
-      }
+    // 从 MAP-Elites 行为网格中为不同岛抽取差异化的异岛精英（防止所有岛拿同一个模板）
+    const archive = this.mapElitesArchive();
+    const distinctElites = Object.entries(archive)
+      .filter(([, ind]) => ind.islandIdx !== islandIdx && ind.id !== parent?.id && ind.role !== "baseline")
+      .sort((a, b) => this.compareIndividuals(a[1], b[1]));
+    if (distinctElites.length > 0) {
+      const [cell, donor] = distinctElites[islandIdx % distinctElites.length];
+      return {
+        parent,
+        migrant: donor,
+        reason: `map_elites_migration(${cell})_from_island_${donor.islandIdx}`,
+      };
     }
 
+    // 兜底：按岛号错位抽取异岛冠军，避免单点广播
+    otherChamps.sort((a, b) => this.compareIndividuals(a, b));
+    const donor = otherChamps[islandIdx % otherChamps.length];
     return {
       parent,
-      migrant: bestOther,
-      reason: `elite_migration_from_island_${bestOther.islandIdx}`,
+      migrant: donor,
+      reason: `diverse_elite_migration_from_island_${donor.islandIdx}`,
     };
   }
 
@@ -270,6 +273,9 @@ export class IslandDB {
       ind.error = `Evaluator report missing primary objective metric '${primaryName}'`;
       return ind;
     }
+
+    // 注入代码行数指标，供 MAP-Elites 紧凑度分桶与反膨胀教练规则使用
+    metrics.code_lines = ind.codeLines;
 
     ind.valid = true;
     ind.metrics = metrics;
@@ -427,8 +433,8 @@ export class IslandDB {
     lines.push("");
 
     // Global Leaderboard
-    const hdr = ["Rank", "ID", "Gen", "Island", "Agent", "Algorithm", ...disp.map((d) => d.label)];
-    const sep = ["---:", "---", "---:", "---", "---", "---", ...disp.map(() => "---:")];
+    const hdr = ["Rank", "ID", "Gen", "Island", "Agent", "Lines", "Algorithm", ...disp.map((d) => d.label)];
+    const sep = ["---:", "---", "---:", "---", "---", "---:", "---", ...disp.map(() => "---:")];
     lines.push("## Global Leaderboard (Top 15 Valid Candidates)", "", `| ${hdr.join(" | ")} |`, `| ${sep.join(" | ")} |`);
 
     this.validIndividuals()
@@ -444,6 +450,7 @@ export class IslandDB {
           String(ind.generation),
           `\`${ind.islandSlug}\``,
           `\`${ind.agentName || "-"}\``,
+          String(ind.codeLines || "-"),
           (ind.algorithmName || "-").slice(0, 38),
           ...mvals,
         ];

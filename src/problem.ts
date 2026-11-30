@@ -68,6 +68,12 @@ export function checkCandidatePolicy(problem: ProblemConfig, candidatePath: stri
     return `Candidate file not found: ${candidatePath}`;
   }
   const text = fs.readFileSync(candidatePath, "utf-8");
+  if (problem.policy.codeLineHardLimit && problem.policy.codeLineHardLimit > 0) {
+    const lineCount = text ? text.split("\n").length : 0;
+    if (lineCount > problem.policy.codeLineHardLimit) {
+      return `候选代码超过行数硬上限（${lineCount} > ${problem.policy.codeLineHardLimit} 行），请精简并删除冗余算子后再提交`;
+    }
+  }
   for (const marker of problem.policy.requiredMarkers) {
     if (!text.includes(marker)) {
       return `Candidate missing required marker: ${JSON.stringify(marker)}`;
@@ -338,6 +344,7 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     contextFiles: (pSec.contextFiles ?? []).map((cf: string) => path.resolve(pdir, cf)),
     immutablePaths: (pSec.immutablePaths ?? []).map(String),
     extraRules: (pSec.extraRules ?? []).map(String),
+    migrationInterval: Math.max(1, Number(pSec.migrationInterval ?? raw.migrationInterval ?? 2)),
     objective: {
       metric: String(objSec.metric),
       direction: (objSec.direction ?? "minimize") as Direction,
@@ -368,6 +375,10 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
       forbiddenPatterns: (polSec.forbiddenPatterns ?? []).map(String),
       commentPrefix: polSec.commentPrefix !== undefined ? String(polSec.commentPrefix) : "//",
       requiredMarkers: (polSec.requiredMarkers ?? []).map(String),
+      codeLineSoftLimit:
+        polSec.codeLineSoftLimit !== undefined ? Number(polSec.codeLineSoftLimit) : undefined,
+      codeLineHardLimit:
+        polSec.codeLineHardLimit !== undefined ? Number(polSec.codeLineHardLimit) : undefined,
     },
     mapElitesAxes,
     coachingRules,

@@ -89,6 +89,10 @@ export interface PolicyConfig {
   forbiddenPatterns: string[];
   commentPrefix?: string;
   requiredMarkers: string[];
+  /** 代码行数软上限：超过后教练规则提示精简重构 */
+  codeLineSoftLimit?: number;
+  /** 代码行数硬上限：超过后直接拒绝，防止缝合怪代码膨胀 */
+  codeLineHardLimit?: number;
 }
 
 export interface EvaluatorConfig {
@@ -134,6 +138,8 @@ export interface ProblemConfig {
   contextFiles: string[];
   immutablePaths: string[];
   extraRules: string[];
+  /** 跨岛迁移间隔代数（默认 2，即每 2 代迁移一次，保留各岛独立演化窗口防止过早趋同） */
+  migrationInterval: number;
   objective: ObjectiveConfig;
   ime?: ImeProblemSpec;
   evaluator: EvaluatorConfig;

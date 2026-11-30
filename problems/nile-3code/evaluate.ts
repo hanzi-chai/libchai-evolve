@@ -134,6 +134,12 @@ function scoreMapping(dynMap: Map<string, string>, data: Nile3CodeData, meta?: S
   const len2 = coll.byLength[2];
   const len3 = coll.byLength[3];
 
+  // 统计前 26 个最高频动态字根占据了多少个不同键位（理想情况接近 26/26）
+  const top26Roots = [...data.dynList]
+    .sort((a, b) => (data.dynDegree.get(b) ?? 0) - (data.dynDegree.get(a) ?? 0))
+    .slice(0, 26);
+  const top26DistinctKeys = new Set(top26Roots.map((r) => dynMap.get(r)!)).size;
+
   return {
     total_collisions: coll.totalCollisions,
     avoidable_collisions: coll.avoidableCollisions,
@@ -145,6 +151,8 @@ function scoreMapping(dynMap: Map<string, string>, data: Nile3CodeData, meta?: S
     unique_codes: coll.uniqueCodes,
     total_chars: coll.totalEntries,
     bucket_histogram: coll.bucketHistogram,
+    hamming_diff_pairs: coll.hammingDiffDist,
+    top26_distinct_keys: top26DistinctKeys,
     key_load: {
       min_dyn_per_key: keyLoad.minPerKey,
       max_dyn_per_key: keyLoad.maxPerKey,
@@ -188,6 +196,7 @@ function formatSummary(report: Record<string, any>): string {
     `Budget: ${report.time_budget_secs}s | Threads: ${report.threads} | Seeds: [${(report.seeds as number[]).join(", ")}] | Compile: ${report.compile_secs}s`,
     `Collisions: mean=${report.mean_collisions} | best=${report.best_collisions} | worst=${report.worst_collisions} (avoidable best=${report.best_avoidable}, lower_bound=${report.unavoidable_lower_bound})`,
     `Breakdown (best run): len2=${best.len2_collisions} (avoidable=${best.len2_avoidable}) | len3=${best.len3_collisions} (avoidable=${best.len3_avoidable}) | buckets=${JSON.stringify(best.bucket_histogram)}`,
+    `Residual anatomy (best run): 1-diff=${best.hamming_diff_pairs?.diff1 ?? 0}, 2-diff=${best.hamming_diff_pairs?.diff2 ?? 0}, 3+-diff=${best.hamming_diff_pairs?.diff3Plus ?? 0} | top26_hubs_distinct_keys=${best.top26_distinct_keys ?? 0}/26 | seed_spread=${report.seed_spread ?? 0}`,
     `Throughput: ${Math.round(tel?.moves_per_sec ?? 0).toLocaleString("en-US")} moves/s (${(tel?.moves_evaluated ?? 0).toLocaleString("en-US")} moves in ${tel?.solve_elapsed_secs ?? 0}s) | last_improve=${tel?.last_improvement_secs ?? 0}s (stagnant=${((tel?.stagnant_fraction ?? 0) * 100).toFixed(1)}%)`,
     `Key load (a-z): min=${best.key_load.min_dyn_per_key}, max=${best.key_load.max_dyn_per_key}, empty=${best.key_load.empty_keys}, std=${best.key_load.std_dyn_per_key}`,
     "Top avoidable collision buckets:",
@@ -307,6 +316,7 @@ function evaluateAlgorithm(opts: {
       mean_collisions: meanCollisions,
       best_collisions: bestCollisions,
       worst_collisions: worstCollisions,
+      seed_spread: worstCollisions - bestCollisions,
       mean_avoidable: meanAvoidable,
       best_avoidable: bestAvoidable,
       unavoidable_lower_bound: bestRun.unavoidable_lower_bound,
@@ -315,9 +325,14 @@ function evaluateAlgorithm(opts: {
         mean_collisions: meanCollisions,
         best_collisions: bestCollisions,
         worst_collisions: worstCollisions,
+        seed_spread: worstCollisions - bestCollisions,
         mean_avoidable: meanAvoidable,
         best_avoidable: bestAvoidable,
         len2_avoidable: bestRun.len2_avoidable,
+        diff1_pairs: bestRun.hamming_diff_pairs?.diff1 ?? 0,
+        diff2_pairs: bestRun.hamming_diff_pairs?.diff2 ?? 0,
+        diff3_pairs: bestRun.hamming_diff_pairs?.diff3Plus ?? 0,
+        top26_distinct_keys: bestRun.top26_distinct_keys ?? 0,
         moves_per_sec: meanMovesPerSec,
         stagnant_fraction: bestRun.telemetry?.stagnant_fraction ?? 0,
       },

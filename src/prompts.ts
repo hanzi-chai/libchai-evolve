@@ -58,11 +58,17 @@ function buildCoachingBlock(
     hints.push(`- ${msg}`);
   }
 
+  const softLimit = db.problem.policy.codeLineSoftLimit;
+  if (softLimit && parent.codeLines > softLimit) {
+    hints.push(
+      `- **代码膨胀警告（父代 ${parent.codeLines} 行 > 建议上限 ${softLimit} 行）**：严禁继续在臃肿代码上机械堆砌新算子！请先重构瘦身、消融并删除低效或重叠的算子，保持代码简洁高效。`,
+    );
+  }
+
   if (migrant?.valid) {
     hints.push(
-      `- **CROSS-ISLAND HYBRIDIZATION**: Migrant \`${migrant.id}\` (${migrant.algorithmName}, ` +
-        `${db.formatBriefMetrics(migrant)}) comes from a DIFFERENT paradigm (\`${migrant.islandSlug}\`). ` +
-        "Do not copy it blindly — synthesize its strongest structural advantage into your island's paradigm!",
+      `- **跨岛启发（非模板复制）**：迁入者 \`${migrant.id}\`（${migrant.algorithmName}，${db.formatBriefMetrics(migrant)}，${migrant.codeLines} 行）来自不同范式（\`${migrant.islandSlug}\`）。` +
+        "切勿照搬迁入者的整套主循环骨架或相位常数，只吸收其 1–2 个与本岛互补的核心机制！",
     );
   }
 
@@ -203,10 +209,23 @@ ${migrant.diagnosticsSummary}
 `
       : "";
 
-  const taskDirective =
-    generation === 1
-      ? `This is **Generation 1 (Paradigm Divergence)**. Build a genuinely strong, clean, high-performance implementation of **${spec.paradigm}** (using baseline \`${problem.baselineFile}\` as interface reference). Aim to decisively beat the baseline.`
-      : `This is **Generation ${generation} (Evolution + Cross-Island Crossover)**. Read both your Primary Parent's file and the Cross-Island Migrant's file (if provided), diagnose the parent's exact bottleneck, and create a stronger successor that preserves your island's paradigm identity while absorbing the strongest ideas from the migrant.`;
+  let taskDirective: string;
+  if (generation === 1) {
+    taskDirective = `当前为 **第 1 代（范式发散）**。请基于参考基线 \`${problem.baselineFile}\` 的接口与高效底层数据结构，干净利落地实现本岛专属范式 **${spec.paradigm}**，目标是稳定且显著地超越基线。`;
+  } else if (!migrant) {
+    taskDirective = `当前为 **第 ${generation} 代（本岛独立深化与消融精修）**。本代不引入跨岛迁移，请深挖本岛主父代的诊断瓶颈，**坚持本岛独特范式**，优先做外科手术式的算法深化与冗余算子裁剪，严禁退化成千篇一律的多阶段缝合怪。`;
+  } else {
+    taskDirective = `当前为 **第 ${generation} 代（演化 + 跨岛定向交叉）**。请阅读主父代与跨岛迁入者的代码，精准定位主父代瓶颈，在**保持本岛范式主体与代码简洁性**的前提下，只吸收迁入者最有价值的 1–2 个正交机制，并用同预算 A/B 消融验证净收益。`;
+  }
+
+  const lineBudgetNote =
+    problem.policy.codeLineSoftLimit || problem.policy.codeLineHardLimit
+      ? `\n- **代码精简与反膨胀铁律（极其重要）**：建议将总代码行数控制在 **${problem.policy.codeLineSoftLimit ?? 2200} 行以内**${problem.policy.codeLineHardLimit ? `（**硬上限 ${problem.policy.codeLineHardLimit} 行，超出将直接被评测拦截失败**）` : ""}。遵守“加一删一”原则：新增机制前先清理无贡献或重叠的旧算子，切忌复制粘贴数千行代码叠加补丁！`
+      : "";
+  const parentSelfTestCmd = parent ? renderSelfTestCommand(problem, parent.codePath, opts.selfTestBudget) : "";
+  const abGuidance = parentSelfTestCmd
+    ? `- **必须做同预算配对 A/B 对照**：用相同预算与多种子对比你的新候选与主父代（\`${parentSelfTestCmd}\`），仅保留相对父代在多随机种子均值上确实有净收益的改动；切勿为单一短预算种子过拟合“急降温”！`
+    : `- 检查诊断中的各分项指标，若发现明显瓶颈，做 1–2 轮定向精修并复测确认净提升。`;
 
   const selfTestCmd = renderSelfTestCommand(problem, candidatePath, opts.selfTestBudget);
   const finishBlock = formatFinishInstruction(resultFile, opts.inlineJsonRequired);
@@ -243,17 +262,17 @@ ${parentSection}${migrantSection}
 ## Hard Rules & Isolation Contract (CRITICAL — DO NOT VIOLATE)
 1. **ONLY create/edit this single candidate file**: \`${candidatePath}\`
    - **DO NOT** modify any immutable/shared project files: ${immutableMd}
-2. **Official Evaluation Budget**: The outer orchestrator will evaluate your candidate at \`budget=${opts.evalFullBudget}s\` (while your quick self-test uses \`${opts.selfTestBudget}s\`). Scale any time-dependent schedules cleanly to the runtime budget.
+2. **Official Evaluation Budget**: The outer orchestrator will evaluate your candidate at \`budget=${opts.evalFullBudget}s\` (while your quick self-test uses \`${opts.selfTestBudget}s\`). Scale any time-dependent schedules cleanly to the runtime budget.${lineBudgetNote}
 ${extraRulesMd}
 
-## Mandatory Self-Test & Iterative Refinement Loop
+## Mandatory Self-Test & Paired A/B Refinement Loop
 Before finishing, you MUST validate and benchmark \`${candidatePath}\` using the immutable evaluator:
 \`\`\`bash
 ${selfTestCmd}
 \`\`\`
 - If compilation/validation fails, fix \`${candidatePath}\` and re-test.
-- Inspect the diagnostics and do **1 to 2 targeted refinement iterations** on \`${candidatePath}\` if you spot an obvious bottleneck or win, re-running the quick self-test to confirm improvement.
-- Keep your self-tests to the quick budget (\`${opts.selfTestBudget}s\`, at most 3–4 runs total); the outer orchestrator runs the full official evaluation.
+${abGuidance}
+- Keep your self-tests to the quick budget (\`${opts.selfTestBudget}s\`, at most 3–4 runs total); the outer orchestrator runs the full multi-seed official evaluation.
 
 ${finishBlock}
 `;
@@ -312,7 +331,11 @@ ${donorsMd}
 
 ## Hard Rules & Isolation Contract
 1. **ONLY create/edit**: \`${candidatePath}\` (never touch ${immutableMd}).
-2. Scale all schedules cleanly to the official budget (\`${opts.evalFullBudget}s\`).
+2. Scale all schedules cleanly to the official budget (\`${opts.evalFullBudget}s\`).${
+    problem.policy.codeLineSoftLimit || problem.policy.codeLineHardLimit
+      ? `\n3. **反代码膨胀铁律**：融合绝不是把多份代码直接拼接！请提炼最精炼的共享内核并裁剪冗余算子，目标控制在 **${problem.policy.codeLineSoftLimit ?? 2200} 行以内**${problem.policy.codeLineHardLimit ? `（硬上限 **${problem.policy.codeLineHardLimit} 行**，超出将被直接拒收）` : ""}。`
+      : ""
+  }
 ${extraRulesMd}
 
 ## Mandatory Self-Test & Verification

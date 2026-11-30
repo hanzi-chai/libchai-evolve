@@ -56,6 +56,12 @@ export interface CollisionAnalysis {
   weightedMeanCodeLength: number;
   byLength: Record<number, LengthBreakdown>;
   bucketHistogram: Record<string, number>;
+  /** 可避免重码对按原始元素序列汉明距离统计（1-diff 表示仅 1 位不同，同键必然重码的静态图着色边） */
+  hammingDiffDist: {
+    diff1: number;
+    diff2: number;
+    diff3Plus: number;
+  };
   topAvoidableBuckets: CollisionBucketDiagnostic[];
   topCollidingElements: ElementHotspotDiagnostic[];
 }
@@ -166,6 +172,7 @@ export function analyzeCollisions(opts: {
   const collisionsByLen = new Map<number, number>();
   const weightedCollByLen = new Map<number, number>();
   const bucketHistogram: Record<string, number> = {};
+  const hammingDiffDist = { diff1: 0, diff2: 0, diff3Plus: 0 };
   const avoidableBuckets: CollisionBucketDiagnostic[] = [];
   const elemAvoidHits = new Map<string, number>();
   const elemWeightedHits = new Map<string, number>();
@@ -190,9 +197,27 @@ export function analyzeCollisions(opts: {
     totalWeightedCollisions += bucketWeightedColl;
     weightedCollByLen.set(len, (weightedCollByLen.get(len) ?? 0) + bucketWeightedColl);
 
-    const distinctRaw = new Set(items.map((x, idx) => x.rawSeqKey ?? `__idx_${idx}`));
-    const avoidableInBucket = distinctRaw.size - 1;
+    const distinctRaw = Array.from(new Set(items.map((x, idx) => x.rawSeqKey ?? `__idx_${idx}`)));
+    const avoidableInBucket = distinctRaw.length - 1;
     if (avoidableInBucket <= 0) continue;
+
+    // 统计桶内两两不同原始序列之间的元素汉明距离（1-diff / 2-diff / 3+-diff）
+    for (let i = 0; i < distinctRaw.length; i++) {
+      if (distinctRaw[i].startsWith("__idx_")) continue;
+      const a = Array.from(distinctRaw[i]);
+      for (let j = i + 1; j < distinctRaw.length; j++) {
+        if (distinctRaw[j].startsWith("__idx_")) continue;
+        const b = Array.from(distinctRaw[j]);
+        if (a.length !== b.length) continue;
+        let diff = 0;
+        for (let p = 0; p < a.length; p++) {
+          if (a[p] !== b[p]) diff++;
+        }
+        if (diff === 1) hammingDiffDist.diff1 += 1;
+        else if (diff === 2) hammingDiffDist.diff2 += 1;
+        else if (diff >= 3) hammingDiffDist.diff3Plus += 1;
+      }
+    }
 
     avoidableBuckets.push({
       code,
@@ -269,6 +294,7 @@ export function analyzeCollisions(opts: {
     weightedMeanCodeLength: totalWeight > 0 ? roundTo(sumWeightedLen / totalWeight, 4) : 0,
     byLength,
     bucketHistogram,
+    hammingDiffDist,
     topAvoidableBuckets: avoidableBuckets.slice(0, opts.topBucketsLimit ?? 10),
     topCollidingElements,
   };
