@@ -1,0 +1,17 @@
+{
+  "name": "libchai-evolve",
+  "version": "0.2.0",
+  "description": "面向汉字输入方案离散优化的多岛 Agent 算法演化框架（支持 Antigravity、Claude Code、Codex、DSH 与自定义 CLI）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "libchai-evolve": "./src/cli.ts"
+  },
+  "scripts": {
+    "evolve": "node ./src/cli.ts",
+    "list-problems": "node ./src/cli.ts list-problems",
+    "list-agents": "node ./src/cli.ts list-agents"
+  }
+}

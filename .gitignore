@@ -1,7 +1,7 @@
-/solver/target/
+/problems/*/solver/target/
+/node_modules/
 **/__pycache__/
 *.pyc
 .DS_Store
 .venv*/
-/results/openevolve_run/
-/results/native_evolve/
+/results/

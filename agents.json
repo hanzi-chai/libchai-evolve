@@ -1,0 +1,60 @@
+{
+  "defaultAgent": "claude",
+  "agents": {
+    "antigravity": {
+      "type": "antigravity",
+      "model": "inherit"
+    },
+    "claude": {
+      "type": "claude",
+      "binary": "claude",
+      "model": "opus",
+      "effort": "high",
+      "permissionMode": "bypassPermissions",
+      "timeoutSecs": 1800,
+      "extraArgs": []
+    },
+    "claude_sonnet": {
+      "type": "claude",
+      "binary": "claude",
+      "model": "sonnet",
+      "effort": "high",
+      "permissionMode": "bypassPermissions",
+      "timeoutSecs": 1800,
+      "extraArgs": []
+    },
+    "codex": {
+      "type": "codex",
+      "binary": "codex",
+      "model": "",
+      "sandbox": "workspace-write",
+      "approveForMe": true,
+      "timeoutSecs": 1800,
+      "extraArgs": []
+    },
+    "dsh": {
+      "type": "dsh",
+      "binary": "dsh",
+      "profile": "headless",
+      "timeoutSecs": 1800,
+      "extraArgs": []
+    },
+    "custom_example": {
+      "type": "custom",
+      "command": [
+        "my-agent-cli",
+        "--cwd",
+        "{cwd}",
+        "--prompt-file",
+        "{prompt_file}",
+        "--schema-file",
+        "{schema_file}",
+        "--result-file",
+        "{result_file}"
+      ],
+      "stdinPrompt": false,
+      "inlineJsonInstructions": true,
+      "timeoutSecs": 1800
+    }
+  }
+}
