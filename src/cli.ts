@@ -1,5 +1,5 @@
-#!/usr/bin/env node
-/** libchai-evolve v3 命令行入口（方案无关自适应多岛元演化框架，纯 TypeScript）。 */
+#!/usr/bin/env bun
+/** libchai-evolve v3 命令行入口（方案无关自适应多岛元演化框架，纯 TypeScript / Bun）。 */
 
 import fs from "node:fs";
 import path from "node:path";
@@ -22,21 +22,34 @@ import {
 } from "./engine.ts";
 import { listProblems, loadProblem } from "./problem.ts";
 import type { EvolutionMode, PersistedState } from "./types.ts";
+import { writeJsonAtomic } from "./utils.ts";
+import { formatVerificationSummary, scoreSolutionFile, verifyCandidate } from "./verifier.ts";
 
 function printHelp(): void {
   console.log(`libchai-evolve v3 — 汉字输入方案自适应多岛元演化框架（TypeScript）
 
 用法:
-  node src/cli.ts <命令> [选项]
+  bun src/cli.ts <命令> [选项]
 
 子命令:
   list-problems                 列出 problems/ 下所有已注册的问题定义
   list-agents                   列出 agents.json / agents.ts 中配置的 Agent 后端
   check-agent <preset>          检查指定 Agent 后端是否已安装并就绪
+  verify <problem> [选项]       编译、按多种子运行候选算法并调用问题评分器客观验证
+  score <problem> <solution>    仅调用问题评分器对单个解文件核验约束并计算目标统计
   run [选项]                    使用 CLI Agent 启动或续跑元演化
   report <run_dir>              重新生成并打印某次运行的 EVOLUTION_REPORT.md
   promote <run_dir>             将某次运行的冠军代码同步到问题 syncTargetFile
   step <action> [选项]          面向外部编排器（如 antigravity/workflow.py）的机读步进协议
+
+常用 \`verify\` 选项:
+  --algorithm <file>            待验证的候选算法文件路径（必填，别名 --candidate）
+  --time-budget <sec>           单次运行时间预算秒数（默认采用问题 fullBudget）
+  --seeds <csv>                 随机种子列表，逗号分隔（默认 101）
+  --threads <N>                 求解器线程数（默认 1）
+  --json-out <file>             可选，输出完整 JSON 验证报告路径
+  --save-artifact <file>        可选，保存最优种子解文件路径（别名 --save-mapping）
+  --no-policy                   可选，跳过候选代码静态合规策略检查
 
 常用 \`run\` 选项:
   -p, --problem <name|dir>      问题名称（problems/ 下目录名）或问题目录路径（必填）
@@ -86,13 +99,17 @@ async function cmdListProblems(): Promise<number> {
     console.log("problems/ 目录下暂未找到任何问题定义。");
     return 0;
   }
-  console.log(`${"问题名".padEnd(18)} ${"主目标".padEnd(26)} ${"预置基线".padEnd(8)} ${"预置岛屿".padEnd(8)} 标题`);
+  console.log(
+    `${"问题名".padEnd(18)} ${"主目标".padEnd(26)} ${"预置基线".padEnd(8)} ${"预置岛屿".padEnd(8)} 标题`,
+  );
   console.log("-".repeat(92));
   for (const p of problems) {
     const obj = `${p.objective.direction} ${p.objective.metric}`;
     const hasBase = p.baselineFile ? "有" : "无(零启动)";
     const islStr = p.islands.length > 0 ? String(p.islands.length) : "动态(Scout)";
-    console.log(`${p.name.padEnd(18)} ${obj.padEnd(26)} ${hasBase.padEnd(10)} ${islStr.padEnd(12)} ${p.title}`);
+    console.log(
+      `${p.name.padEnd(18)} ${obj.padEnd(26)} ${hasBase.padEnd(10)} ${islStr.padEnd(12)} ${p.title}`,
+    );
   }
   return 0;
 }
@@ -105,7 +122,9 @@ async function cmdListAgents(agentsConfig?: string): Promise<number> {
   for (const [name, backend] of Object.entries(reg.backends)) {
     const { ok, message } = backend.checkHealth();
     const label = name + (name === reg.defaultAgent ? " *" : "");
-    console.log(`${label.padEnd(18)} ${backend.backendType.padEnd(14)} ${(ok ? "OK" : "MISSING").padEnd(8)} ${message}`);
+    console.log(
+      `${label.padEnd(18)} ${backend.backendType.padEnd(14)} ${(ok ? "OK" : "MISSING").padEnd(8)} ${message}`,
+    );
   }
   return 0;
 }
@@ -116,6 +135,86 @@ async function cmdCheckAgent(preset: string, agentsConfig?: string): Promise<num
   const { ok, message } = backend.checkHealth();
   console.log(`[${ok ? "OK" : "FAIL"}] ${preset} (${backend.backendType}): ${message}`);
   return ok ? 0 : 1;
+}
+
+async function cmdVerify(argv: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      problem: { type: "string", short: "p" },
+      algorithm: { type: "string" },
+      candidate: { type: "string" },
+      "time-budget": { type: "string" },
+      seeds: { type: "string", default: "101" },
+      threads: { type: "string", default: "1" },
+      "json-out": { type: "string" },
+      "save-artifact": { type: "string" },
+      "save-mapping": { type: "string" },
+      "no-policy": { type: "boolean" },
+    },
+  });
+
+  const problemRef = values.problem || positionals[0];
+  if (!problemRef) {
+    throw new Error("用法：verify <problem> --algorithm <file> [--time-budget 60] [--seeds 101]");
+  }
+  const candidateRef = values.algorithm || values.candidate;
+  if (!candidateRef) {
+    throw new Error("缺少必填参数：--algorithm <file>");
+  }
+
+  const problem = await loadProblem(problemRef);
+  const timeBudget = values["time-budget"] ? Number(values["time-budget"]) : problem.verifier.fullBudget;
+  if (!Number.isFinite(timeBudget) || timeBudget <= 0) {
+    throw new Error(`非法时间预算：--time-budget=${values["time-budget"]}`);
+  }
+  const seeds = (values.seeds || "101")
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter(Number.isFinite);
+  const threads = Number(values.threads ?? "1");
+  const saveTarget = values["save-artifact"] || values["save-mapping"];
+
+  const report = await verifyCandidate({
+    problem,
+    candidatePath: path.resolve(candidateRef),
+    timeBudget,
+    seeds: seeds.length > 0 ? seeds : [101],
+    threads: Number.isFinite(threads) && threads >= 1 ? threads : 1,
+    saveArtifactTo: saveTarget ? path.resolve(saveTarget) : null,
+    checkPolicy: !values["no-policy"],
+  });
+
+  if (values["json-out"]) {
+    writeJsonAtomic(path.resolve(values["json-out"]), report);
+  }
+  console.log(report.summary || formatVerificationSummary(problem, report));
+  return report.valid ? 0 : 1;
+}
+
+async function cmdScore(argv: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      problem: { type: "string", short: "p" },
+    },
+  });
+  const problemRef = values.problem || positionals[0];
+  const solutionRef = values.problem ? positionals[0] : positionals[1];
+  if (!problemRef || !solutionRef) {
+    throw new Error("用法：score <problem> <solution_file>");
+  }
+
+  const problem = await loadProblem(problemRef);
+  const res = await scoreSolutionFile(problem, solutionRef);
+  if (!res.valid) {
+    console.error(`解非法：${res.error ?? "未知错误"}`);
+    return 1;
+  }
+  console.log(JSON.stringify(res, null, 2));
+  return 0;
 }
 
 async function cmdRun(argv: string[]): Promise<number> {
@@ -166,7 +265,10 @@ async function cmdRun(argv: string[]): Promise<number> {
 
   const defaultAgent = values.agent || reg.defaultAgent;
   const islandAgents = values["island-agents"]
-    ? values["island-agents"].split(",").map((s) => s.trim()).filter(Boolean)
+    ? values["island-agents"]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
     : [];
   const metaAgent = values["meta-agent"] || defaultAgent;
   const synthesisAgent = values["synthesis-agent"] || defaultAgent;
@@ -225,9 +327,12 @@ async function cmdRun(argv: string[]): Promise<number> {
   console.log(`Meta-Evolve 演化完成 — 问题: ${problem.name}（模式: ${db.config.mode}）`);
   console.log(`运行目录:  ${db.runDir}`);
   console.log(`演化报告:  ${db.reportPath}`);
-  console.log(`已完成代数: ${db.completedGenerations} / 上限 ${db.config.maxGenerations} | 换血次数: ${db.refreshCount}`);
+  console.log(
+    `已完成代数: ${db.completedGenerations} / 上限 ${db.config.maxGenerations} | 换血次数: ${db.refreshCount}`,
+  );
   if (db.stoppedEarly) console.log(`自适应停止: ${db.stopReason}`);
-  if (db.baseline()?.valid) console.log(`初始基线:  ${db.formatBriefMetrics(db.baseline()!)}`);
+  const base = db.baseline();
+  if (base?.valid) console.log(`初始基线:  ${db.formatBriefMetrics(base)}`);
   if (champ?.valid) {
     console.log(
       `全局冠军:  ${champ.id} (${champ.agentName}) | ${champ.algorithmName} | ${db.formatBriefMetrics(champ)}`,
@@ -587,6 +692,8 @@ async function main(): Promise<number> {
     if (!positionals[0]) throw new Error("用法：check-agent <preset>");
     return await cmdCheckAgent(positionals[0], values["agents-config"]);
   }
+  if (cmd === "verify") return await cmdVerify(rest);
+  if (cmd === "score") return await cmdScore(rest);
   if (cmd === "run") return await cmdRun(rest);
   if (cmd === "report") return await cmdReport(rest);
   if (cmd === "promote") return await cmdPromote(rest);

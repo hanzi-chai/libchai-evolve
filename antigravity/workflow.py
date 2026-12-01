@@ -31,9 +31,9 @@ META_MODEL: str = str(RAW_ARGS.get("meta_model", MODEL))
 
 
 async def run_ts_step(*step_args: str) -> dict[str, Any]:
-    """调用 `node src/cli.ts step ...`，转发 stderr 日志并解析 stdout JSON。"""
+    """调用 `bun src/cli.ts step ...`，转发 stderr 日志并解析 stdout JSON。"""
     proc = await asyncio.create_subprocess_exec(
-        "node",
+        "bun",
         str(CLI_TS),
         "step",
         *step_args,
@@ -91,7 +91,7 @@ phase("初始化 Meta-Evolve 运行上下文")
 init_args: list[str] = [
     "init",
     "--problem",
-    str(RAW_ARGS.get("problem", "nile-3code")),
+    str(RAW_ARGS.get("problem", "nile")),
     "--agent",
     f"antigravity:{MODEL}",
     "--meta-agent",

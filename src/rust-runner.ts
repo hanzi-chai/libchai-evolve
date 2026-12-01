@@ -1,14 +1,14 @@
 /**
- * Reusable Rust solver compiler & strict wall-clock single-core runner for IME optimization problems.
- *
- * Isolates every candidate build in an ephemeral temp directory using direct `rustc` invocation
- * (zero Cargo lock contention during parallel island evaluations) and enforces wall-clock budgets.
+ * 通用单文件 Rust 求解器编译器与严格单核墙钟执行器（异步非阻塞、零模板壳）：
+ * - 在独立临时目录中直接调用 `rustc` 编译单个完整候选求解器文件，零 Cargo 锁竞争；
+ * - 统一执行外部墙钟计时与硬超时强杀，不依赖求解器自报耗时；`--meta` 遥测文件为可选。
  */
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runSubprocess } from "./utils.ts";
 
 export interface SolverMeta {
   elapsed_secs?: number;
@@ -32,60 +32,68 @@ export interface SeedRunResult {
   seed: number;
   wallSecs: number;
   outputPath: string;
-  meta: SolverMeta;
+  /** 求解器可选写出的 meta.json 遥测内容（未写出或解析失败时为 undefined） */
+  meta?: SolverMeta;
   error?: string;
 }
 
+let cachedRustcPath: string | null = null;
+
 export function findRustc(): string {
-  const whichRes = spawnSync("which", ["rustc"], { encoding: "utf-8" });
-  const fromPath = whichRes.status === 0 ? whichRes.stdout.trim().split("\n")[0] : "";
+  if (cachedRustcPath && fs.existsSync(cachedRustcPath)) {
+    return cachedRustcPath;
+  }
+  const fromPath = Bun.which("rustc") ?? "";
   const home = os.homedir();
+  const exeName = process.platform === "win32" ? "rustc.exe" : "rustc";
   const candidates = [
     fromPath,
+    path.join(home, ".cargo", "bin", exeName),
     "/opt/homebrew/opt/rustup/bin/rustc",
     path.join(home, ".rustup", "toolchains", "stable-aarch64-apple-darwin", "bin", "rustc"),
     path.join(home, ".rustup", "toolchains", "stable-x86_64-apple-darwin", "bin", "rustc"),
-    path.join(home, ".cargo", "bin", "rustc"),
   ].filter(Boolean);
 
   for (const cand of candidates) {
     if (!fs.existsSync(cand)) continue;
     const res = spawnSync(cand, ["--version"], { encoding: "utf-8", timeout: 5000 });
-    if (res.status === 0) return cand;
+    if (res.status === 0) {
+      cachedRustcPath = cand;
+      return cand;
+    }
   }
-  throw new Error(
-    "Could not find a working `rustc`. Ensure Rust toolchain is installed (e.g. /opt/homebrew/opt/rustup/bin/rustc).",
-  );
+  throw new Error("未找到可用的 `rustc`。请确认已安装 Rust 工具链并将其加入 PATH。");
 }
 
 /**
- * Compile a candidate Rust file alongside fixed harness source files (e.g. `main.rs`, `io.rs`)
- * inside `workDir` into an `-C opt-level=3 -C target-cpu=native` native binary.
+ * 将单个完整候选 Rust 源文件复制到隔离临时目录，
+ * 并以 `-C opt-level=3 -C target-cpu=native` 编译为原生可执行文件。
  */
-export function compileRustSolver(opts: {
-  fixedFiles: Record<string, string>;
-  candidateFile: { srcPath: string; destName: string };
-  entryFile?: string;
+export async function compileRustSolver(opts: {
+  candidatePath: string;
   workDir: string;
   binaryName?: string;
-  compileTimeoutMs?: number;
-}): CompileResult {
+  compileTimeoutSecs?: number;
+}): Promise<CompileResult> {
   const rustc = findRustc();
   const srcDir = path.join(opts.workDir, "src");
   fs.mkdirSync(srcDir, { recursive: true });
 
-  for (const [destName, srcPath] of Object.entries(opts.fixedFiles)) {
-    fs.copyFileSync(srcPath, path.join(srcDir, destName));
-  }
-  fs.copyFileSync(opts.candidateFile.srcPath, path.join(srcDir, opts.candidateFile.destName));
+  const entryPath = path.join(srcDir, "solver.rs");
+  fs.copyFileSync(opts.candidatePath, entryPath);
 
-  const binPath = path.join(opts.workDir, opts.binaryName ?? "ime_solver");
-  const entryPath = path.join(srcDir, opts.entryFile ?? "main.rs");
+  const rawBinName = opts.binaryName ?? "ime_solver";
+  const binName =
+    process.platform === "win32" && !rawBinName.toLowerCase().endsWith(".exe")
+      ? `${rawBinName}.exe`
+      : rawBinName;
+  const binPath = path.join(opts.workDir, binName);
+  const compileTimeoutSecs = opts.compileTimeoutSecs ?? 60;
 
   const t0 = performance.now();
-  const proc = spawnSync(
-    rustc,
-    [
+  const proc = await runSubprocess({
+    cmd: [
+      rustc,
       "--edition=2021",
       "-C",
       "opt-level=3",
@@ -99,28 +107,30 @@ export function compileRustSolver(opts: {
       "-o",
       binPath,
     ],
-    { encoding: "utf-8", timeout: opts.compileTimeoutMs ?? 60_000 },
-  );
+    cwd: opts.workDir,
+    timeoutSecs: compileTimeoutSecs,
+  });
   const compileSecs = (performance.now() - t0) / 1000;
 
-  if (proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
-    return { ok: false, binPath: null, compileSecs, message: "Compilation timed out (>60s)." };
+  if (proc.timedOut) {
+    return { ok: false, binPath: null, compileSecs, message: `编译超时（>${compileTimeoutSecs}s）。` };
   }
-  if (proc.status !== 0) {
+  if (proc.code !== 0) {
     return {
       ok: false,
       binPath: null,
       compileSecs,
-      message: (proc.stderr || proc.stdout || String(proc.error || "Unknown compile failure")).trim(),
+      message: (proc.stderr || proc.stdout || `编译失败（退出码 ${proc.code}）`).trim(),
     };
   }
-  return { ok: true, binPath, compileSecs, message: (proc.stderr || "").trim() };
+  return { ok: true, binPath, compileSecs, message: proc.stderr.trim() };
 }
 
 /**
- * Execute a compiled solver binary for one RNG seed with strict wall-clock budget enforcement.
+ * 按统一 CLI 协议以指定随机种子与外部墙钟预算运行已编译的求解器二进制。
+ * 协议参数：--data-dir <dir> --time-budget <sec> --seed <u64> --threads <N> --output <file> --meta <json>
  */
-export function runRustSolverSeed(opts: {
+export async function runRustSolverSeed(opts: {
   binPath: string;
   dataDir: string;
   timeBudget: number;
@@ -129,11 +139,11 @@ export function runRustSolverSeed(opts: {
   workDir: string;
   outputFilename?: string;
   extraArgs?: string[];
-}): SeedRunResult {
+}): Promise<SeedRunResult> {
   const threads = opts.threads ?? 1;
   const outputPath = path.join(opts.workDir, opts.outputFilename ?? `solution_seed_${opts.seed}.txt`);
   const metaPath = path.join(opts.workDir, `meta_seed_${opts.seed}.json`);
-  const hardTimeoutMs = Math.round((opts.timeBudget + 3.0) * 1000);
+  const hardTimeoutSecs = opts.timeBudget + 3.0;
 
   const cliArgs = [
     "--data-dir",
@@ -152,49 +162,53 @@ export function runRustSolverSeed(opts: {
   ];
 
   const t0 = performance.now();
-  const proc = spawnSync(opts.binPath, cliArgs, { encoding: "utf-8", timeout: hardTimeoutMs });
+  const proc = await runSubprocess({
+    cmd: [opts.binPath, ...cliArgs],
+    cwd: opts.workDir,
+    timeoutSecs: hardTimeoutSecs,
+  });
   const wallSecs = (performance.now() - t0) / 1000;
 
-  if (proc.error && (proc.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+  if (proc.timedOut) {
     return {
       ok: false,
       seed: opts.seed,
       wallSecs,
       outputPath,
-      meta: {},
-      error: `Hard timeout exceeded (${(opts.timeBudget + 3.0).toFixed(1)}s for budget ${opts.timeBudget.toFixed(1)}s).`,
+      error: `超出硬超时限制（超过 ${hardTimeoutSecs.toFixed(1)}s，预算为 ${opts.timeBudget.toFixed(1)}s）。`,
     };
   }
-  if (proc.status !== 0) {
+  if (proc.code !== 0) {
     return {
       ok: false,
       seed: opts.seed,
       wallSecs,
       outputPath,
-      meta: {},
-      error: `Solver exited with code ${proc.status}: ${(proc.stderr || proc.stdout || "").trim()}`,
+      error: `求解器异常退出（退出码 ${proc.code}）：${(proc.stderr || proc.stdout || "").trim()}`,
     };
   }
 
-  let meta: SolverMeta = {};
+  // 以框架外部墙钟为唯一权威预算裁判（留出合理进程启停与文件读写余量）
+  if (wallSecs > opts.timeBudget + 2.0) {
+    return {
+      ok: false,
+      seed: opts.seed,
+      wallSecs,
+      outputPath,
+      error: `违反时间预算：外部墙钟=${wallSecs.toFixed(3)}s > 预算上限=${(opts.timeBudget + 2.0).toFixed(3)}s（预算=${opts.timeBudget.toFixed(3)}s）。`,
+    };
+  }
+
+  let meta: SolverMeta | undefined;
   if (fs.existsSync(metaPath)) {
     try {
-      meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as SolverMeta;
+      const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as SolverMeta;
+      }
     } catch {
-      meta = {};
+      meta = undefined;
     }
-  }
-
-  const solveElapsed = Number(meta.elapsed_secs ?? wallSecs);
-  if (solveElapsed > opts.timeBudget + 0.5 || wallSecs > opts.timeBudget + 2.5) {
-    return {
-      ok: false,
-      seed: opts.seed,
-      wallSecs,
-      outputPath,
-      meta,
-      error: `Time budget violated: solve_elapsed=${solveElapsed.toFixed(3)}s, wall=${wallSecs.toFixed(3)}s > budget=${opts.timeBudget.toFixed(3)}s.`,
-    };
   }
 
   return { ok: true, seed: opts.seed, wallSecs, outputPath, meta };

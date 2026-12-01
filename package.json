@@ -4,14 +4,22 @@
   "description": "面向汉字输入方案离散优化的多岛 Agent 算法演化框架（支持 Antigravity、Claude Code、Codex、DSH 与自定义 CLI）",
   "type": "module",
   "engines": {
-    "node": ">=22.18.0"
+    "bun": ">=1.0.0"
   },
   "bin": {
     "libchai-evolve": "./src/cli.ts"
   },
   "scripts": {
-    "evolve": "node ./src/cli.ts",
-    "list-problems": "node ./src/cli.ts list-problems",
-    "list-agents": "node ./src/cli.ts list-agents"
+    "evolve": "bun ./src/cli.ts",
+    "list-problems": "bun ./src/cli.ts list-problems",
+    "list-agents": "bun ./src/cli.ts list-agents",
+    "check": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
   }
 }

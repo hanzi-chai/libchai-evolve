@@ -37,7 +37,12 @@
       "binary": "dsh",
       "profile": "headless",
       "timeoutSecs": 1800,
-      "extraArgs": []
+      "extraArgs": [
+        "--permission-mode",
+        "danger-full-access",
+        "--approval-policy",
+        "never"
+      ]
     },
     "custom_example": {
       "type": "custom",

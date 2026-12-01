@@ -1,27 +1,21 @@
 {
   "problem": {
-    "name": "nile-3code",
+    "name": "nile",
     "title": "你乐三码（三码汉字输入方案选重最小化）",
     "description": "将全部动态字根自由分配到 26 个英文字母键位（a..z），固定字根键位锁定，最小化拆分表中全部汉字（二码与三码独立按完整编码串判重）的无权总选重数。",
-    "candidateFilename": "algorithm.rs",
-    "contextFiles": [
-      "PROBLEM.md",
-      "solver/src/io.rs"
-    ],
+    "candidateFilename": "solver.rs",
+    "contextFiles": ["PROBLEM.md"],
     "immutablePaths": [
-      "problems/nile-3code/data/*",
-      "problems/nile-3code/PROBLEM.md",
-      "problems/nile-3code/problem.json",
-      "problems/nile-3code/verify.ts",
-      "problems/nile-3code/solver/src/main.rs",
-      "problems/nile-3code/solver/src/io.rs",
-      "problems/nile-3code/solver/Cargo.toml"
+      "problems/nile/data/*",
+      "problems/nile/PROBLEM.md",
+      "problems/nile/problem.json",
+      "problems/nile/score.ts"
     ],
     "extraRules": [
-      "**纯 std 严格单核 Rust**：禁止引入外部 crate，严禁使用 `std::thread`、`thread::spawn` 或 `thread::scope`。使用 `crate::io::{FastRng, Problem, SolveConfig, SolveResult, NUM_KEYS, NUM_LEN2_SLOTS, NUM_SLOTS}`。",
-      "**保留 `// EVOLVE-BLOCK-START` 与 `// EVOLVE-BLOCK-END` 标记**，导出 `pub fn solve(problem: &Problem, config: &SolveConfig) -> SolveResult`。",
-      "**严格遵守时间预算**：在 `(config.time_budget_secs - 0.15).max(0.05)` 秒前结束搜索，所有阶段时间分配必须随 `config.time_budget_secs` 平滑缩放。",
-      "**精确计分与诚实遥测**：准确统计 `iterations`、`moves_evaluated` 并定期记录 `trajectory`，确保零编译警告，注释尽量使用中文。"
+      "**纯 std 严格单核单文件 Rust 程序**：候选文件为完整的 `solver.rs`（含 `fn main()`），禁止引入外部 crate，严禁使用 `std::thread`、`thread::spawn` 或 `thread::scope`。",
+      "**遵循统一 CLI 协议**：支持 `--data-dir <dir>`、`--time-budget <sec>`、`--seed <u64>`、`--threads <N>`、`--output <file>` 与可选 `--meta <json>`；按 UTF-8 输出全部动态字根映射（每行 `<动态字根>\\t<a-z>`，不重不漏且不含固定字根）。",
+      "**严格遵守外部墙钟预算**：确保整个进程（含加载数据、搜索与写出文件）在 `--time-budget` 给定秒数前结束（建议搜索阶段预留 0.15s 收尾），所有阶段调度必须随预算平滑缩放。",
+      "**推荐写出诚实遥测（`--meta`）**：可选写出 JSON 包含 `elapsed_secs`、`reported_objective`（总选重数）、`iterations`、`moves_evaluated`、`trajectory`，确保零编译警告，注释尽量使用中文。"
     ]
   },
   "objective": {
@@ -67,30 +61,17 @@
         "description": "拆分表中全部汉字的无权精确总选重数。"
       }
     ],
-    "constraints": [
-      "固定字根键位不可修改",
-      "单键字根数无上下限约束",
-      "严格单核串行 Rust 求解"
-    ]
+    "constraints": ["固定字根键位不可修改", "单键字根数无上下限约束", "严格单核串行 Rust 求解"]
   },
+  "solver": {
+    "kind": "rust",
+    "dataDir": "data",
+    "binaryName": "nile_solver",
+    "reportedObjectiveField": "reported_collisions",
+    "reportedTolerance": 0
+  },
+  "scorer": "score.ts",
   "verifier": {
-    "command": [
-      "node",
-      "{problem_dir}/verify.ts",
-      "--algorithm",
-      "{candidate}",
-      "--time-budget",
-      "{budget}",
-      "--seeds",
-      "{seeds}",
-      "--threads",
-      "1",
-      "--json-out",
-      "{json_out}",
-      "--save-mapping",
-      "{artifact_out}"
-    ],
-    "selfTestCommand": "node {problem_dir}/verify.ts --algorithm {candidate} --time-budget {self_test_budget} --seeds {seeds} --threads 1",
     "stage1Budget": 10.0,
     "stage1Seeds": "101,202",
     "stage1PruneRatio": 1.35,
@@ -102,15 +83,8 @@
     "artifactFilename": "best_mapping.txt"
   },
   "policy": {
-    "forbiddenPatterns": [
-      "std::thread",
-      "thread::spawn",
-      "thread::scope"
-    ],
+    "forbiddenPatterns": ["std::thread", "thread::spawn", "thread::scope"],
     "commentPrefix": "//",
-    "requiredMarkers": [
-      "EVOLVE-BLOCK-START",
-      "EVOLVE-BLOCK-END"
-    ]
+    "requiredMarkers": []
   }
 }

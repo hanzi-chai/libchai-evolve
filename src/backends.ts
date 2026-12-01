@@ -5,14 +5,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentOutput, AgentPresetConfig, AgentsFileConfig, AgentTask } from "./types.ts";
 import {
-  ROOT_DIR,
-  Semaphore,
   ensureDir,
   expandEnvMap,
   extractJsonObject,
+  ROOT_DIR,
   readJsonIfExists,
   renderTemplate,
   runSubprocess,
+  Semaphore,
   whichBinary,
   writeJsonAtomic,
 } from "./utils.ts";
@@ -454,7 +454,9 @@ export function buildBackend(name: string, cfg: AgentPresetConfig): AgentBackend
     case "antigravity":
       return new AntigravityBackend(name, cfg);
     default:
-      throw new Error(`Unsupported agent backend type '${String((cfg as any).type)}' for preset '${name}'`);
+      throw new Error(
+        `Unsupported agent backend type '${String((cfg as { type?: unknown }).type)}' for preset '${name}'`,
+      );
   }
 }
 

@@ -1,14 +1,10 @@
 /** Shared async, subprocess, formatting, and JSON parsing utilities (zero external deps). */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-export const ROOT_DIR = path.resolve(__dirname, "..");
+export const ROOT_DIR = path.resolve(import.meta.dir, "..");
 export const PROBLEMS_DIR = path.join(ROOT_DIR, "problems");
 export const RESULTS_DIR = path.join(ROOT_DIR, "results");
 
@@ -31,7 +27,7 @@ export function ensureDir(dirPath: string): void {
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf-8");
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf-8");
   fs.renameSync(tmp, filePath);
 }
 
@@ -46,7 +42,7 @@ export function readJsonIfExists<T = Record<string, unknown>>(filePath: string):
 
 export function renderTemplate(template: string, vars: Record<string, string>): string {
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => {
-    return Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : match;
+    return Object.hasOwn(vars, key) ? vars[key] : match;
   });
 }
 
@@ -61,12 +57,10 @@ export function formatMetricValue(val: number | null | undefined, fmt = ".2f"): 
 }
 
 export function whichBinary(name: string): string | null {
-  if (name.includes(path.sep) && fs.existsSync(name)) return path.resolve(name);
-  const res = spawnSync("which", [name], { encoding: "utf-8" });
-  if (res.status === 0 && res.stdout.trim()) {
-    return res.stdout.trim().split("\n")[0];
+  if ((name.includes(path.sep) || name.includes("/")) && fs.existsSync(name)) {
+    return path.resolve(name);
   }
-  return null;
+  return Bun.which(name);
 }
 
 export function expandEnvMap(extra?: Record<string, string>): NodeJS.ProcessEnv {
@@ -205,11 +199,7 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
   }
 
   const fenceRegex = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/g;
-  const matches: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = fenceRegex.exec(trimmed)) !== null) {
-    matches.push(m[1]);
-  }
+  const matches = Array.from(trimmed.matchAll(fenceRegex), (m) => m[1]);
   for (let i = matches.length - 1; i >= 0; i--) {
     try {
       const parsed = JSON.parse(matches[i]);
@@ -217,7 +207,7 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
         return parsed as Record<string, unknown>;
       }
     } catch {
-      continue;
+      // 忽略无效 JSON 代码块，继续尝试前一个匹配
     }
   }
 

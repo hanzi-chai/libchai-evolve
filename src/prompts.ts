@@ -9,9 +9,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import type { IslandDB } from "./archive.ts";
+import type { GenerationProgressEval, IslandDB } from "./archive.ts";
 import { evaluateCoachingRules, renderSelfTestCommand } from "./problem.ts";
-import type { GenerationProgressEval } from "./archive.ts";
 import type { Individual, IslandSpec, SynthesisSpec } from "./types.ts";
 
 export const SCOUT_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -66,7 +65,10 @@ export const AGENT_OUTPUT_SCHEMA: Record<string, unknown> = {
       description: "3-6 条具体实现的机制或消融删减（中文）",
     },
     self_test_metric: { type: "number", description: "自测中观测到的主指标均值" },
-    parent_self_test_metric: { type: "number", description: "同预算配对自测中主父代的主指标均值（无父代时填 -1）" },
+    parent_self_test_metric: {
+      type: "number",
+      description: "同预算配对自测中主父代的主指标均值（无父代时填 -1）",
+    },
     notes: { type: "string", description: "经验教训、观察到的残余瓶颈或下代建议（中文）" },
   },
   required: ["candidate_path", "algorithm_name", "hypothesis", "key_mechanisms", "self_test_metric"],
@@ -88,7 +90,8 @@ export const META_DIRECTOR_SCHEMA: Record<string, unknown> = {
     recommended_decision: {
       type: "string",
       enum: ["continue", "refresh", "stop_to_synthesis"],
-      description: "下一轮元决策：continue（继续演化）/ refresh（淘汰趋同或停滞岛屿并换血新建范式）/ stop_to_synthesis（确认已无高价值新方向，进入终极融合）",
+      description:
+        "下一轮元决策：continue（继续演化）/ refresh（淘汰趋同或停滞岛屿并换血新建范式）/ stop_to_synthesis（确认已无高价值新方向，进入终极融合）",
     },
     decision_rationale: { type: "string", description: "做出上述元决策的清晰中文依据" },
     next_islands: {
@@ -101,7 +104,8 @@ export const META_DIRECTOR_SCHEMA: Record<string, unknown> = {
           action: {
             type: "string",
             enum: ["keep_deepen", "assign_simplify", "replace_with_new"],
-            description: "keep_deepen（延续深化）/ assign_simplify（指派本岛做代码瘦身消融）/ replace_with_new（淘汰旧岛，启用全新假说）",
+            description:
+              "keep_deepen（延续深化）/ assign_simplify（指派本岛做代码瘦身消融）/ replace_with_new（淘汰旧岛，启用全新假说）",
           },
           slug: { type: "string" },
           title: { type: "string" },
@@ -149,7 +153,7 @@ function readFilePreview(filePath: string, maxChars = 6000): string {
   if (!fs.existsSync(filePath)) return "";
   const txt = fs.readFileSync(filePath, "utf-8").trim();
   if (!txt) return "";
-  return txt.length <= maxChars ? txt : txt.slice(0, maxChars) + "\n...(已截断，完整内容请直接读取该文件)";
+  return txt.length <= maxChars ? txt : `${txt.slice(0, maxChars)}\n...(已截断，完整内容请直接读取该文件)`;
 }
 
 function listSharedFiles(sharedDir: string): string[] {
@@ -197,15 +201,15 @@ export function buildScoutPrompt(opts: {
 1. **深度数学与数据侦察**：
    - 先仔细阅读问题上下文文件：
 ${contextMd}
-   - 查看 \`${problem.problemDir}\` 下的数据文件，并在 \`${path.join(db.runDir, "scratch")}\` 写简短的 TypeScript（\`node\` 直接执行）或一次性分析脚本，**从第一性原理出发**定量分析这个问题的组合结构：
+   - 查看 \`${problem.problemDir}\` 下的数据文件，并在 \`${path.join(db.runDir, "scratch")}\` 写简短的 TypeScript（\`bun\` 直接执行）或一次性分析脚本，**从第一性原理出发**定量分析这个问题的组合结构：
      * 决策变量规模、值域、度数/频率分布、耦合图结构、稀疏性/稠密度；
      * 是否存在精确或近似对称性、硬约束、不可避免下界、天然子问题分解；
      * 评估状态空间能否放进 CPU L1/L2 Cache，增量评估复杂度如何。
 2. **撰写活体研究笔记 \`${db.insightsPath}\`**（中文 Markdown）：
    - 把你用脚本测出来的**精确统计数字与数学洞察**清晰记录下来，作为全岛共享的第一版科学知识库。
-3. **编写可复用自建诊断工具 \`${db.diagnoseToolPath}\`**（零外部依赖 TypeScript，Node 24 可直接 \`node ${db.diagnoseToolPath} <解文件路径>\` 运行）：
+3. **编写可复用自建诊断工具 \`${db.diagnoseToolPath}\`**（零外部依赖 TypeScript，Bun 可直接 \`bun ${db.diagnoseToolPath} <解文件路径>\` 运行）：
    - 该工具接收命令行第一个参数 \`<artifact_path>\`（即官方验证器保存的最优解文件），读取 \`${problem.problemDir}\` 下的只读数据，向 stdout 打印**不超过 40 行**的高密度中文结构诊断（例如残余误差来源剖析、关键变量冲突分布、瓶颈子结构等），帮助后续所有岛屿看清算法真正的短板。
-   - 请务必测试 \`node --check\` 或对一个临时构造的虚拟解试跑，确保无语法错误（且只读外部文件，**绝不修改**任何问题目录文件！）。
+   - 请务必试跑验证（例如对临时构造的虚拟解运行 \`bun ${db.diagnoseToolPath} <虚拟解路径>\` 或使用 \`bun build --no-bundle\` 检查语法），确保无语法与运行错误（且只读外部文件，**绝不修改**任何问题目录文件！）。
 4. **规划 ${db.config.numIslands} 个真正正交的初始岛屿范式 + 待探索假说队列（\`hypotheses_backlog\`）**：
    - 基于你刚刚发现的数学结构，设计 **${db.config.numIslands} 个在数据结构/邻域尺度/全局搜索机理上真正差异化的岛屿**，避免所有岛屿都是同一种算法的微调。
    - 同时把暂时放不进前 ${db.config.numIslands} 个岛、但很有潜力的备选思路写入 \`hypotheses_backlog\`，供后续 Meta-Director 换血时启用。
@@ -230,7 +234,12 @@ export function buildBootstrapPrompt(opts: {
   const problem = db.problem;
   const contextMd = problem.contextFiles.map((f) => `- \`${f}\``).join("\n");
   const extraRulesMd = problem.extraRules.map((r) => `- ${r}`).join("\n");
-  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, Math.min(5, db.config.agentSelfTestBudget), problem.verifier.stage1Seeds.split(",")[0]);
+  const selfTestCmd = renderSelfTestCommand(
+    problem,
+    candidatePath,
+    Math.min(5, db.config.agentSelfTestBudget),
+    problem.verifier.stage1Seeds.split(",")[0],
+  );
 
   return `阶段 0B：零基线冷启动求解器构建 — ${problem.title}
 
@@ -242,7 +251,7 @@ ${contextMd}
 
 ## 目标与要求
 1. **唯一允许创建/编辑的目标文件**：\`${candidatePath}\`（严禁触碰 \`${problem.problemDir}\` 下任何文件）。
-2. **追求简洁、快速、易读、可扩展**：建议控制在 **250 ~ 600 行**（绝不超过 1,000 行），把数据结构写干净，避免过度工程化或堆砌复杂策略，为第 1 代多岛范式发散留出充裕创新空间。
+2. **构建完整可独立运行的单文件求解器**：问题目录不预置 I/O 模板壳，你需要从零编写完整的命令行参数解析、只读数据加载、核心求解、解文件写出与可选遥测输出。建议将 I/O 读写与搜索逻辑结构清晰地分离，总行数控制在 **250 ~ 650 行**（绝不超过 1,000 行），避免过度工程化或堆砌复杂策略，为第 1 代多岛范式发散提供干净易复用的起点。
 3. **硬约束**：
 ${extraRulesMd}
 4. **必须实测通过官方验证器**：
@@ -307,7 +316,8 @@ export function buildIslandPrompt(opts: {
       `- **跨岛启发（非模板复制）**：迁入者 \`${migrant.id}\`（${migrant.algorithmName}，${db.formatBriefMetrics(migrant)}）来自异岛 \`${migrant.islandSlug}\`。切勿照搬其整套主循环骨架，只吸收 1–2 个与本岛互补的核心机制！`,
     );
   }
-  const coachingMd = hints.length > 0 ? hints.join("\n") : "- 请结合官方验证摘要与自建诊断工具输出定位核心瓶颈。";
+  const coachingMd =
+    hints.length > 0 ? hints.join("\n") : "- 请结合官方验证摘要与自建诊断工具输出定位核心瓶颈。";
 
   const hist = db
     .islandHistory(spec.idx)
@@ -364,7 +374,7 @@ ${parent.diagnosticsSummary}
     ? renderSelfTestCommand(problem, parent.codePath, cfg.agentSelfTestBudget)
     : "";
   const diagnoseHint = fs.existsSync(db.diagnoseToolPath)
-    ? `- 你也可以用自建诊断工具剖析你的解：\`node ${db.diagnoseToolPath} <你保存的解文件>\``
+    ? `- 你也可以用自建诊断工具剖析你的解：\`bun ${db.diagnoseToolPath} <你保存的解文件>\``
     : "";
 
   const baseline = db.baseline();
@@ -448,7 +458,9 @@ export function buildMetaDirectorPrompt(opts: {
 - **机制**: ${ind.keyMechanisms.join("；") || "-"}
 - **正式指标**: ${db.formatBriefMetrics(ind)}${seedsTxt ? ` | 分种子: [${seedsTxt}]` : ""}
 - **Agent 笔记**: ${ind.agentNotes || "-"}${
-        ind.customDiagnostics ? `\n- **自建诊断解剖**:\n\`\`\`text\n${ind.customDiagnostics.slice(0, 1200)}\n\`\`\`` : ""
+        ind.customDiagnostics
+          ? `\n- **自建诊断解剖**:\n\`\`\`text\n${ind.customDiagnostics.slice(0, 1200)}\n\`\`\``
+          : ""
       }`;
     })
     .join("\n\n");
@@ -468,7 +480,10 @@ export function buildMetaDirectorPrompt(opts: {
     .join("\n");
 
   const activeIslandsMd = db.specs
-    .map((s) => `- 岛 ${s.idx} \`${s.slug}\`（mode=${s.mode ?? "explore"}, born=G${s.bornAtGen ?? 0}）：${s.title} — ${s.paradigm}`)
+    .map(
+      (s) =>
+        `- 岛 ${s.idx} \`${s.slug}\`（mode=${s.mode ?? "explore"}, born=G${s.bornAtGen ?? 0}）：${s.title} — ${s.paradigm}`,
+    )
     .join("\n");
 
   const backlogMd =
@@ -516,7 +531,7 @@ ${backlogMd}
 1. **必须更新活体研究笔记 \`${db.insightsPath}\`**（中文）：
    - 总结第 ${generation} 代新证实的规律、被证伪的机制、出现的代码膨胀或跨种子方差成因，以及残余误差的新特征。
 2. **按需升级自建诊断工具 \`${db.diagnoseToolPath}\`**：
-   - 如果当前诊断还看不清导致顽固误差的根因，可以直接改进 \`diagnose.ts\`（必须保持只读、不改任何官方验证器，且用 \`node\` 试跑确认不报错）。
+   - 如果当前诊断还看不清导致顽固误差的根因，可以直接改进 \`diagnose.ts\`（必须保持只读、不改任何官方验证器，且用 \`bun\` 试跑确认不报错）。
 3. **按需蒸馏共享内核参考 \`${db.sharedDir}\`**：
    - 若某岛发现了显著加速的无损底层数据结构且全岛存在重复造轮子或代码膨胀，可把干净紧凑的底层评估结构说明/参考片段整理到 \`${db.sharedDir}/kernel_guide.md\`（或参考代码），帮助各岛轻装上阵。
 4. **规划下一代全部 ${db.specs.length} 个岛屿（\`next_islands\`）并更新 \`hypotheses_backlog\`**：
@@ -546,7 +561,10 @@ export function buildSynthesisPrompt(opts: {
 
   const donorsMd = donors
     .map(
-      (d, idx) => `### 供体 #${idx + 1}：\`${d.id}\`（岛 \`${d.islandSlug}\` — ${d.algorithmName} | ${d.codeLines} 行）
+      (
+        d,
+        idx,
+      ) => `### 供体 #${idx + 1}：\`${d.id}\`（岛 \`${d.islandSlug}\` — ${d.algorithmName} | ${d.codeLines} 行）
 - **代码路径**：\`${d.codePath}\`
 - **官方验证（${cfg.evalFullBudget}s, seeds=${cfg.evalSeeds}）**：${db.formatBriefMetrics(d)}
 - **核心机制**：${d.keyMechanisms.join("；") || d.hypothesis}

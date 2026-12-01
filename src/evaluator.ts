@@ -1,6 +1,6 @@
 /**
  * 方案无关的官方级联验证器 + Agent 自建诊断工具执行器（严格物理隔离）：
- * - 唯一裁判权归属不可变的官方 verify 脚本；
+ * - 唯一裁判权归属框架级验证引擎 + 问题只读客观评分模块（score.ts），亦兼容自定义 verifier.command；
  * - 官方验证通过后，最佳努力运行 `run_dir/tools/diagnose.ts <artifact>` 收集补充解剖（失败绝不影响官方评分）。
  */
 
@@ -10,13 +10,22 @@ import type { IslandDB } from "./archive.ts";
 import { checkCandidatePolicy, renderVerifierCommand } from "./problem.ts";
 import type { EvalReport, Individual, ProblemConfig } from "./types.ts";
 import {
-  RESULTS_DIR,
-  Semaphore,
   ensureDir,
+  RESULTS_DIR,
   readJsonIfExists,
   runSubprocess,
+  Semaphore,
   writeJsonAtomic,
 } from "./utils.ts";
+import { verifyCandidate } from "./verifier.ts";
+
+function parseSeedList(seeds: string): number[] {
+  const parsed = seeds
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter(Number.isFinite);
+  return parsed.length > 0 ? parsed : [101];
+}
 
 export async function runOfficialVerifier(opts: {
   problem: ProblemConfig;
@@ -34,21 +43,41 @@ export async function runOfficialVerifier(opts: {
   if (policyErr !== null) {
     const errReport: EvalReport = { valid: false, stage: "policy", error: policyErr };
     writeJsonAtomic(jsonOut, errReport);
-    return { report: errReport, summary: `[INVALID - policy]\nError: ${policyErr}` };
+    return { report: errReport, summary: `[验证失败 - policy]\n错误：${policyErr}` };
   }
 
-  const cmd = renderVerifierCommand(problem, {
+  ensureDir(path.dirname(jsonOut));
+
+  // 标准模式：由框架级验证引擎直接编译运行求解器并调用问题纯评分模块（完全异步非阻塞）
+  const customCmd = renderVerifierCommand(problem, {
     candidate: candidatePath,
     budget,
     seeds,
     jsonOut,
     artifactOut,
   });
-  ensureDir(path.dirname(jsonOut));
 
+  if (!customCmd) {
+    const report = await sem.withPermit(() =>
+      verifyCandidate({
+        problem,
+        candidatePath,
+        timeBudget: budget,
+        seeds: parseSeedList(seeds),
+        threads: 1,
+        saveArtifactTo: artifactOut,
+        checkPolicy: false,
+      }),
+    );
+    writeJsonAtomic(jsonOut, report);
+    const summary = String(report.summary || report.error || "");
+    return { report, summary };
+  }
+
+  // 自定义命令模式（兼容非标准求解器或外部验证脚本）
   const res = await sem.withPermit(() =>
     runSubprocess({
-      cmd,
+      cmd: customCmd,
       cwd: problem.problemDir,
     }),
   );
@@ -71,14 +100,11 @@ export async function runOfficialVerifier(opts: {
 }
 
 /** 最佳努力运行 Agent 自建诊断脚本 `run_dir/tools/diagnose.ts <artifact>`，只做辅助剖析，绝不影响官方分数。 */
-export async function runCustomDiagnoseTool(
-  db: IslandDB,
-  artifactPath: string | null,
-): Promise<string> {
+export async function runCustomDiagnoseTool(db: IslandDB, artifactPath: string | null): Promise<string> {
   if (!artifactPath || !fs.existsSync(artifactPath)) return "";
   if (!fs.existsSync(db.diagnoseToolPath)) return "";
   const res = await runSubprocess({
-    cmd: ["node", db.diagnoseToolPath, artifactPath],
+    cmd: ["bun", db.diagnoseToolPath, artifactPath],
     cwd: db.problem.problemDir,
     timeoutSecs: 15,
   });
@@ -94,10 +120,7 @@ function shouldPruneStage1(
   if (baselineS1Val === null) return { pruned: false, reason: "" };
   const ev = problem.verifier;
   if (problem.objective.direction === "minimize") {
-    const cutoff = Math.max(
-      baselineS1Val * ev.stage1PruneRatio,
-      baselineS1Val + ev.stage1PruneAbsMargin,
-    );
+    const cutoff = Math.max(baselineS1Val * ev.stage1PruneRatio, baselineS1Val + ev.stage1PruneAbsMargin);
     if (s1Val > cutoff) {
       return {
         pruned: true,
@@ -228,7 +251,7 @@ export async function evaluateBatchCascade(opts: {
       });
       const customDiag = report.valid ? await runCustomDiagnoseTool(db, artOut) : "";
       if (customDiag) {
-        fs.writeFileSync(path.join(cdir, "custom_diagnose.txt"), customDiag + "\n", "utf-8");
+        fs.writeFileSync(path.join(cdir, "custom_diagnose.txt"), `${customDiag}\n`, "utf-8");
       }
       return { ind, report, summary, fullJson, artOut, customDiag };
     }),

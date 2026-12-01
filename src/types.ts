@@ -93,11 +93,53 @@ export interface PolicyConfig {
   codeLineHardLimit?: number;
 }
 
+/** 单解客观评分结果（由问题专属 score.ts 返回） */
+export interface SolutionScoreResult {
+  valid: boolean;
+  error?: string;
+  /** 单次解的精确主目标标量（用于跨种子统计聚合与自报值核验） */
+  objective?: number;
+  /** 可选附加统计数据（如分码长选重、唯一编码数等），最优种子的统计将透传进 EvalReport.metrics */
+  metrics?: Record<string, number>;
+}
+
+/** 问题专属纯评分模块契约：仅负责加载只读数据、核验解约束并计算主目标与统计量 */
+export interface ProblemScorerModule<TData = unknown> {
+  /** 可选：预加载问题只读数据（一次多种子评测仅调用一次，避免重复读盘） */
+  loadData?: (dataDir: string) => TData | Promise<TData>;
+  /** 核验单个解文件是否满足硬约束，并从头重算精确主目标与附加统计数据 */
+  evaluateSolution: (solutionPath: string, data: TData) => SolutionScoreResult | Promise<SolutionScoreResult>;
+}
+
+/** 求解器运行配置（零模板无壳模式：直接编译并按统一 CLI 协议运行单个候选求解器文件） */
+export interface SolverRunnerConfig {
+  /** 求解器运行器类型（当前内置 rust 单文件直编模式） */
+  kind: "rust";
+  /** 问题只读数据目录（绝对路径，配置中可写相对 problemDir 的路径，默认 data） */
+  dataDir: string;
+  /** 编译产物二进制名（默认 <problemName>_solver） */
+  binaryName: string;
+  /** 可选：若求解器在 meta.json 中自报了目标值（优先 reported_objective，其次此字段），则核验其与官方验算的一致性 */
+  reportedObjectiveField?: string;
+  /** 自报目标值与官方独立验算值之间允许的绝对误差容差（整数目标默认 0，浮点目标可设如 1e-6） */
+  reportedTolerance: number;
+  /** 传给求解器二进制的额外命令行参数 */
+  extraArgs: string[];
+}
+
+/** 问题客观评分器配置 */
+export interface ScorerConfig {
+  /** 评分模块绝对路径（如 problems/nile/score.ts） */
+  modulePath: string;
+  /** 评分器读取的数据目录（绝对路径，默认与 solver.dataDir 或 problemDir/data 一致） */
+  dataDir: string;
+}
+
 export interface VerifierConfig {
-  /** 验证命令模板，支持占位符：{problem_dir}, {root_dir}, {candidate}, {budget}, {seeds}, {json_out}, {artifact_out} */
-  command: string[];
-  /** 供 Agent 自测运行的命令模板 */
-  selfTestCommand: string;
+  /** 可选自定义验证命令模板（逃生舱；标准模式由框架直接调度 solver + scorer，无需填写） */
+  command?: string[];
+  /** 可选自定义 Agent 自测命令模板（缺省时由框架自动生成 `bun src/cli.ts verify ...`） */
+  selfTestCommand?: string;
   stage1Budget: number;
   stage1Seeds: string;
   stage1PruneRatio: number;
@@ -150,6 +192,8 @@ export interface ProblemConfig {
   extraRules: string[];
   objective: ObjectiveConfig;
   ime?: ImeProblemSpec;
+  solver?: SolverRunnerConfig;
+  scorer?: ScorerConfig;
   verifier: VerifierConfig;
   policy: PolicyConfig;
   mapElitesAxes: MapElitesAxis[];

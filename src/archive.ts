@@ -8,6 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { classifyMapElitesAxis, isObjectiveBetter, orientMetric } from "./problem.ts";
 import type {
   EvalReport,
   GenerationAudit,
@@ -18,7 +19,6 @@ import type {
   ProblemConfig,
   RunSettings,
 } from "./types.ts";
-import { classifyMapElitesAxis, isObjectiveBetter, orientMetric } from "./problem.ts";
 import {
   countFileLines,
   ensureDir,
@@ -224,26 +224,23 @@ export class IslandDB {
    * 仅纳入主目标与全局最优差距在合理容忍范围内的有效候选，避免“极短但极差的代码”伪占前沿。
    */
   paretoFrontier(maxGen?: number): Individual[] {
-    const valids = this.validIndividuals(maxGen);
+    const valids = this.validIndividuals(maxGen).filter(
+      (i): i is Individual & { primaryMetric: number } => i.primaryMetric !== null,
+    );
     if (valids.length === 0) return [];
     const dir = this.problem.objective.direction;
-    const bestOriented = orientMetric(dir, valids[0].primaryMetric!);
+    const bestOriented = orientMetric(dir, valids[0].primaryMetric);
     const tolerance = Math.max(Math.abs(bestOriented) * 0.05, 4.0);
 
-    const eligible = valids.filter(
-      (i) => orientMetric(dir, i.primaryMetric!) <= bestOriented + tolerance,
-    );
+    const eligible = valids.filter((i) => orientMetric(dir, i.primaryMetric) <= bestOriented + tolerance);
 
-    const vec = (i: Individual): [number, number, number] => [
-      orientMetric(dir, i.primaryMetric!),
+    const vec = (i: Individual & { primaryMetric: number }): [number, number, number] => [
+      orientMetric(dir, i.primaryMetric),
       i.codeLines || 999999,
       i.metrics.seed_spread ?? 999999,
     ];
     const dominates = (a: [number, number, number], b: [number, number, number]): boolean =>
-      a[0] <= b[0] &&
-      a[1] <= b[1] &&
-      a[2] <= b[2] &&
-      (a[0] < b[0] || a[1] < b[1] || a[2] < b[2]);
+      a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && (a[0] < b[0] || a[1] < b[1] || a[2] < b[2]);
 
     const front: Individual[] = [];
     for (const cand of eligible) {
@@ -268,7 +265,7 @@ export class IslandDB {
     let pairedSeedTotal = 0;
 
     if (curBest?.valid && curBest.primaryMetric !== null) {
-      if (!prevBest || !prevBest.valid || prevBest.primaryMetric === null) {
+      if (!prevBest?.valid || prevBest.primaryMetric === null) {
         primaryImproved = true;
       } else {
         const prevO = orientMetric(dir, prevBest.primaryMetric);
@@ -283,8 +280,7 @@ export class IslandDB {
           if (isObjectiveBetter(dir, curVal, prevVal)) pairedSeedWins += 1;
         }
 
-        const majorityPairedWin =
-          pairedSeedTotal > 0 && pairedSeedWins > pairedSeedTotal / 2;
+        const majorityPairedWin = pairedSeedTotal > 0 && pairedSeedWins > pairedSeedTotal / 2;
         if (gain >= eps || (gain > 0 && majorityPairedWin)) {
           primaryImproved = true;
         }
@@ -294,8 +290,8 @@ export class IslandDB {
     const frontBefore = this.paretoFrontier(gen - 1);
     const frontAfter = this.paretoFrontier(gen);
     const approxDominates = (oldInd: Individual, cand: Individual): boolean => {
-      const oldP = orientMetric(dir, oldInd.primaryMetric!);
-      const candP = orientMetric(dir, cand.primaryMetric!);
+      const oldP = orientMetric(dir, oldInd.primaryMetric ?? Number.POSITIVE_INFINITY);
+      const candP = orientMetric(dir, cand.primaryMetric ?? Number.POSITIVE_INFINITY);
       const oldL = oldInd.codeLines || 999999;
       const candL = cand.codeLines || 999999;
       const oldS = oldInd.metrics.seed_spread ?? 999999;
@@ -351,7 +347,11 @@ export class IslandDB {
 
     // 精简消融任务不引入新迁入代码，专心减法瘦身
     if (spec?.mode === "simplify") {
-      return { parent: this.globalBest() ?? parent, migrant: null, reason: "dedicated_simplification_ablation" };
+      return {
+        parent: this.globalBest() ?? parent,
+        migrant: null,
+        reason: "dedicated_simplification_ablation",
+      };
     }
 
     const interval = Math.max(1, this.config.migrationInterval);
@@ -566,7 +566,7 @@ export class IslandDB {
       ind.algorithmName || ind.error.slice(0, 120),
     ];
     const lines = writeHeader ? [header.join("\t"), row.map(esc).join("\t")] : [row.map(esc).join("\t")];
-    fs.appendFileSync(ledger, lines.join("\n") + "\n", "utf-8");
+    fs.appendFileSync(ledger, `${lines.join("\n")}\n`, "utf-8");
 
     if (!ind.valid || ind.primaryMetric === null) return;
     const bestMetaPath = path.join(problemResultsDir, "best_summary.json");
@@ -586,10 +586,7 @@ export class IslandDB {
         updatedAt: nowTimestamp(),
       });
       if (fs.existsSync(ind.codePath)) {
-        fs.copyFileSync(
-          ind.codePath,
-          path.join(problemResultsDir, `best_${this.problem.candidateFilename}`),
-        );
+        fs.copyFileSync(ind.codePath, path.join(problemResultsDir, `best_${this.problem.candidateFilename}`));
       }
       if (ind.artifactPath && fs.existsSync(ind.artifactPath)) {
         const artName = this.problem.verifier.artifactFilename ?? path.basename(ind.artifactPath);
@@ -604,9 +601,7 @@ export class IslandDB {
     }
     const obj = this.problem.objective;
     const primaryDisp = obj.displayMetrics.find((d) => d.metric === obj.metric);
-    const parts = [
-      `${obj.metric}=${formatMetricValue(ind.primaryMetric, primaryDisp?.fmt ?? ".2f")}`,
-    ];
+    const parts = [`${obj.metric}=${formatMetricValue(ind.primaryMetric, primaryDisp?.fmt ?? ".2f")}`];
     for (const dm of obj.displayMetrics) {
       if (dm.metric === obj.metric) continue;
       if (ind.metrics[dm.metric] !== undefined) {
@@ -712,16 +707,24 @@ export class IslandDB {
     for (const spec of this.specs) {
       const hist = this.islandHistory(spec.idx);
       const ib = this.islandBest(spec.idx);
-      lines.push(`### 岛 ${spec.idx}：${spec.title}（\`${spec.slug}\`，模式：\`${spec.mode ?? "explore"}\`，建于 G${spec.bornAtGen ?? 0}）`);
+      lines.push(
+        `### 岛 ${spec.idx}：${spec.title}（\`${spec.slug}\`，模式：\`${spec.mode ?? "explore"}\`，建于 G${spec.bornAtGen ?? 0}）`,
+      );
       lines.push(`- **范式**: ${spec.paradigm}`);
       lines.push(`- **岛内最优**: ${ib ? `\`${ib.id}\`（${this.formatBriefMetrics(ib)}）` : "暂无有效解"}`);
       if (hist.length > 0) {
-        lines.push("", `| 代 | ID | 有效 | 行数 | ${obj.metric} | 父代/迁入 | 假设 |`, "| ---: | --- | --- | ---: | ---: | --- | --- |");
+        lines.push(
+          "",
+          `| 代 | ID | 有效 | 行数 | ${obj.metric} | 父代/迁入 | 假设 |`,
+          "| ---: | --- | --- | ---: | ---: | --- | --- |",
+        );
         for (const h of hist) {
           const rel = [...h.parentIds, ...h.migrantIds.map((m) => `M:${m}`)].join(",") || "-";
           const hyp = (h.hypothesis || h.error || "-").replace(/\s+/g, " ").slice(0, 80);
           const pv = h.valid ? formatMetricValue(h.primaryMetric, ".2f") : "FAIL";
-          lines.push(`| ${h.generation} | \`${h.id}\` | ${h.valid ? "✅" : "❌"} | ${h.codeLines} | ${pv} | \`${rel}\` | ${hyp} |`);
+          lines.push(
+            `| ${h.generation} | \`${h.id}\` | ${h.valid ? "✅" : "❌"} | ${h.codeLines} | ${pv} | \`${rel}\` | ${hyp} |`,
+          );
         }
       }
       lines.push("");
@@ -748,10 +751,24 @@ export class IslandDB {
     }
 
     if (champ?.diagnosticsSummary) {
-      lines.push(`## 冠军官方验证摘要（\`${champ.id}\`）`, "", "```text", champ.diagnosticsSummary, "```", "");
+      lines.push(
+        `## 冠军官方验证摘要（\`${champ.id}\`）`,
+        "",
+        "```text",
+        champ.diagnosticsSummary,
+        "```",
+        "",
+      );
     }
     if (champ?.customDiagnostics) {
-      lines.push(`## 冠军自建诊断工具解剖（\`tools/diagnose.ts\`）`, "", "```text", champ.customDiagnostics, "```", "");
+      lines.push(
+        `## 冠军自建诊断工具解剖（\`tools/diagnose.ts\`）`,
+        "",
+        "```text",
+        champ.customDiagnostics,
+        "```",
+        "",
+      );
     }
 
     fs.writeFileSync(this.reportPath, lines.join("\n"), "utf-8");

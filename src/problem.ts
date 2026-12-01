@@ -11,6 +11,8 @@ import type {
   IslandSpec,
   MapElitesAxis,
   ProblemConfig,
+  ScorerConfig,
+  SolverRunnerConfig,
   SynthesisSpec,
   TieBreaker,
 } from "./types.ts";
@@ -114,7 +116,9 @@ export function renderVerifierCommand(
     jsonOut: string;
     artifactOut: string | null;
   },
-): string[] {
+): string[] | null {
+  const raw = problem.verifier.command;
+  if (!raw || raw.length === 0) return null;
   const vars: Record<string, string> = {
     problem_dir: problem.problemDir,
     root_dir: ROOT_DIR,
@@ -125,7 +129,6 @@ export function renderVerifierCommand(
     artifact_out: opts.artifactOut ?? "",
     ...problem.verifier.extraVars,
   };
-  const raw = problem.verifier.command;
   const cmd: string[] = [];
   for (let i = 0; i < raw.length; i++) {
     const tok = raw[i];
@@ -147,13 +150,19 @@ export function renderSelfTestCommand(
   selfTestBudget: number,
   seedsOverride?: string,
 ): string {
+  const seeds = seedsOverride ?? problem.verifier.stage1Seeds;
+  if (!problem.verifier.selfTestCommand) {
+    const cliEntry = path.join(ROOT_DIR, "src", "cli.ts");
+    return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1`;
+  }
   const vars: Record<string, string> = {
     problem_dir: problem.problemDir,
     root_dir: ROOT_DIR,
+    problem: problem.name,
     candidate: candidatePath,
     self_test_budget: String(selfTestBudget),
     budget: String(selfTestBudget),
-    seeds: seedsOverride ?? problem.verifier.stage1Seeds,
+    seeds,
     ...problem.verifier.extraVars,
   };
   return renderTemplate(problem.verifier.selfTestCommand, vars);
@@ -237,45 +246,109 @@ export function defineProblem<T>(spec: T): T {
   return spec;
 }
 
+type RawDict = Record<string, unknown>;
+
+function asDict(val: unknown): RawDict {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as RawDict) : {};
+}
+
+function asDictList(val: unknown): RawDict[] {
+  return Array.isArray(val) ? val.map(asDict) : [];
+}
+
 export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
   const pdir = resolveProblemDir(problemRef);
   const tsPath = path.join(pdir, "problem.ts");
   const jsonPath = path.join(pdir, "problem.json");
 
-  let raw: Record<string, any>;
+  let raw: RawDict;
   if (fs.existsSync(tsPath)) {
-    const mod = await import(pathToFileURL(tsPath).href);
-    raw = mod.default ?? mod;
+    const mod = (await import(pathToFileURL(tsPath).href)) as { default?: unknown };
+    raw = asDict(mod.default ?? mod);
   } else {
-    raw = JSON.parse(fs.readFileSync(jsonPath, "utf-8"));
+    raw = asDict(JSON.parse(fs.readFileSync(jsonPath, "utf-8")));
   }
 
-  const pSec = raw.problem ?? raw;
-  const objSec = raw.objective;
-  const evSec = raw.verifier ?? raw.evaluator;
-  const polSec = raw.policy ?? {};
-  const meAxesRaw = raw.mapElites?.axes ?? [];
+  const pSec = raw.problem ? asDict(raw.problem) : raw;
+  const objSec = asDict(raw.objective);
+  const evSec = asDict(raw.verifier ?? raw.evaluator);
+  const polSec = asDict(raw.policy);
+  const meAxesRaw = asDictList(asDict(raw.mapElites).axes);
+
+  const problemName = String(pSec.name);
+  const candidateFilename = String(pSec.candidateFilename);
+
+  let solver: SolverRunnerConfig | undefined;
+  const defaultBinaryName = `${problemName.replace(/[^a-zA-Z0-9_-]/g, "_")}_solver`;
+  if (raw.solver && typeof raw.solver === "object" && !Array.isArray(raw.solver)) {
+    const sSec = asDict(raw.solver);
+    solver = {
+      kind: (sSec.kind ?? "rust") as "rust",
+      dataDir: path.resolve(pdir, String(sSec.dataDir ?? "data")),
+      binaryName: String(sSec.binaryName ?? defaultBinaryName),
+      reportedObjectiveField: sSec.reportedObjectiveField ? String(sSec.reportedObjectiveField) : undefined,
+      reportedTolerance: Number(sSec.reportedTolerance ?? 0),
+      extraArgs: Array.isArray(sSec.extraArgs) ? sSec.extraArgs.map(String) : [],
+    };
+  } else if (candidateFilename.endsWith(".rs")) {
+    // 缺省无模板配置时，自动采用标准单文件 Rust 求解器运行器
+    solver = {
+      kind: "rust",
+      dataDir: path.join(pdir, "data"),
+      binaryName: defaultBinaryName,
+      reportedTolerance: 0,
+      extraArgs: [],
+    };
+  }
+
+  let scorer: ScorerConfig | undefined;
+  const defaultDataDir = solver?.dataDir ?? path.join(pdir, "data");
+  if (typeof raw.scorer === "string" && raw.scorer.trim()) {
+    scorer = {
+      modulePath: path.resolve(pdir, raw.scorer.trim()),
+      dataDir: defaultDataDir,
+    };
+  } else if (raw.scorer && typeof raw.scorer === "object" && !Array.isArray(raw.scorer)) {
+    const scSec = asDict(raw.scorer);
+    const modRel = scSec.module ?? scSec.modulePath ?? "score.ts";
+    scorer = {
+      modulePath: path.resolve(pdir, String(modRel)),
+      dataDir: scSec.dataDir ? path.resolve(pdir, String(scSec.dataDir)) : defaultDataDir,
+    };
+  } else if (fs.existsSync(path.join(pdir, "score.ts"))) {
+    scorer = {
+      modulePath: path.join(pdir, "score.ts"),
+      dataDir: defaultDataDir,
+    };
+  }
+
+  const verifierCommand =
+    Array.isArray(evSec.command) && evSec.command.length > 0 ? evSec.command.map(String) : undefined;
+
+  if (!verifierCommand && (!solver || !scorer)) {
+    throw new Error(
+      `问题 '${problemName}' 必须提供 solver + scorer（如 score.ts）配置，或提供自定义 verifier.command。`,
+    );
+  }
 
   const baselineFile = pSec.baselineFile ? path.resolve(pdir, String(pSec.baselineFile)) : undefined;
-  const syncTargetFile = pSec.syncTargetFile
-    ? path.resolve(pdir, String(pSec.syncTargetFile))
-    : baselineFile;
+  const syncTargetFile = pSec.syncTargetFile ? path.resolve(pdir, String(pSec.syncTargetFile)) : baselineFile;
 
-  const tieBreakers: TieBreaker[] = (objSec.tieBreakers ?? []).map((tb: any) => ({
+  const tieBreakers: TieBreaker[] = asDictList(objSec.tieBreakers).map((tb) => ({
     metric: String(tb.metric),
     direction: (tb.direction ?? "minimize") as Direction,
   }));
-  const displayMetrics: DisplayMetric[] = (objSec.displayMetrics ?? []).map((dm: any) => ({
+  const displayMetrics: DisplayMetric[] = asDictList(objSec.displayMetrics).map((dm) => ({
     metric: String(dm.metric),
     label: String(dm.label ?? dm.metric),
-    fmt: dm.fmt ?? ".2f",
+    fmt: dm.fmt !== undefined ? String(dm.fmt) : ".2f",
   }));
 
   const mapElitesAxes: MapElitesAxis[] =
     meAxesRaw.length > 0
-      ? meAxesRaw.map((ax: any) => {
-          const thresholds = (ax.thresholds as number[]).map(Number);
-          const bucketNames = (ax.bucketNames as string[]).map(String);
+      ? meAxesRaw.map((ax) => {
+          const thresholds = Array.isArray(ax.thresholds) ? ax.thresholds.map(Number) : [];
+          const bucketNames = Array.isArray(ax.bucketNames) ? ax.bucketNames.map(String) : [];
           if (bucketNames.length !== thresholds.length + 1) {
             throw new Error(`MAP-Elites 轴 '${ax.metric}' 的 bucketNames 数量必须等于 thresholds + 1`);
           }
@@ -288,76 +361,78 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
         })
       : DEFAULT_MAP_ELITES_AXES;
 
-  const coachingRules: CoachingRule[] = (raw.coachingRules ?? []).map((cr: any) => ({
+  const coachingRules: CoachingRule[] = asDictList(raw.coachingRules).map((cr) => ({
     metric: String(cr.metric),
-    op: cr.op,
+    op: cr.op as CoachingRule["op"],
     threshold: cr.threshold !== undefined ? Number(cr.threshold) : undefined,
-    relativeToGlobalMax:
-      cr.relativeToGlobalMax !== undefined ? Number(cr.relativeToGlobalMax) : undefined,
+    relativeToGlobalMax: cr.relativeToGlobalMax !== undefined ? Number(cr.relativeToGlobalMax) : undefined,
     message: String(cr.message),
   }));
 
-  const islands: IslandSpec[] = (raw.islands ?? []).map((isl: any, i: number) => ({
+  const islands: IslandSpec[] = asDictList(raw.islands).map((isl, i) => ({
     idx: i,
     slug: String(isl.slug),
     title: String(isl.title),
     paradigm: String(isl.paradigm),
     mission: String(isl.mission),
-    keyIdeas: (isl.keyIdeas ?? []).map(String),
+    keyIdeas: Array.isArray(isl.keyIdeas) ? isl.keyIdeas.map(String) : [],
     bornAtGen: 0,
     mode: "explore",
   }));
 
+  const rawSynth = asDictList(raw.synthesis);
   const synthesisVariants: SynthesisSpec[] =
-    Array.isArray(raw.synthesis) && raw.synthesis.length > 0
-      ? raw.synthesis.map((sv: any) => ({
+    rawSynth.length > 0
+      ? rawSynth.map((sv) => ({
           slug: String(sv.slug),
           title: String(sv.title),
           mission: String(sv.mission),
         }))
       : DEFAULT_SYNTHESIS_VARIANTS;
 
-  const ime: ImeProblemSpec | undefined = raw.ime
+  const imeRaw = raw.ime ? asDict(raw.ime) : null;
+  const imeCodeLen = imeRaw ? asDict(imeRaw.codeLength) : {};
+  const ime: ImeProblemSpec | undefined = imeRaw
     ? {
         codeLength: {
-          min: Number(raw.ime.codeLength?.min ?? 1),
-          max: Number(raw.ime.codeLength?.max ?? 4),
+          min: Number(imeCodeLen.min ?? 1),
+          max: Number(imeCodeLen.max ?? 4),
           disjointByLength:
-            raw.ime.codeLength?.disjointByLength !== undefined
-              ? Boolean(raw.ime.codeLength.disjointByLength)
-              : undefined,
-          notes: raw.ime.codeLength?.notes ? String(raw.ime.codeLength.notes) : undefined,
+            imeCodeLen.disjointByLength !== undefined ? Boolean(imeCodeLen.disjointByLength) : undefined,
+          notes: imeCodeLen.notes ? String(imeCodeLen.notes) : undefined,
         },
-        alphabetSize: Number(raw.ime.alphabetSize ?? 26),
-        corpusSize: raw.ime.corpusSize !== undefined ? Number(raw.ime.corpusSize) : undefined,
-        decisionVariables: (raw.ime.decisionVariables ?? []).map((v: any) => ({
-          kind: v.kind ?? "custom",
+        alphabetSize: Number(imeRaw.alphabetSize ?? 26),
+        corpusSize: imeRaw.corpusSize !== undefined ? Number(imeRaw.corpusSize) : undefined,
+        decisionVariables: asDictList(imeRaw.decisionVariables).map((v) => ({
+          kind: (v.kind ?? "custom") as ImeProblemSpec["decisionVariables"][number]["kind"],
           name: String(v.name ?? v.kind ?? "var"),
           description: String(v.description ?? ""),
           coupledWith: Array.isArray(v.coupledWith) ? v.coupledWith.map(String) : [],
         })),
-        objectives: (raw.ime.objectives ?? []).map((o: any) => ({
-          kind: o.kind ?? "custom",
+        objectives: asDictList(imeRaw.objectives).map((o) => ({
+          kind: (o.kind ?? "custom") as ImeProblemSpec["objectives"][number]["kind"],
           name: String(o.name ?? o.kind ?? "obj"),
           weight: o.weight !== undefined ? Number(o.weight) : undefined,
           weighted: o.weighted !== undefined ? Boolean(o.weighted) : undefined,
           description: String(o.description ?? ""),
         })),
-        constraints: Array.isArray(raw.ime.constraints) ? raw.ime.constraints.map(String) : [],
+        constraints: Array.isArray(imeRaw.constraints) ? imeRaw.constraints.map(String) : [],
       }
     : undefined;
 
   return {
-    name: String(pSec.name),
-    title: String(pSec.title ?? pSec.name),
+    name: problemName,
+    title: String(pSec.title ?? problemName),
     description: String(pSec.description ?? ""),
     problemDir: pdir,
-    candidateFilename: String(pSec.candidateFilename),
+    candidateFilename,
     baselineFile,
     syncTargetFile,
-    contextFiles: (pSec.contextFiles ?? []).map((cf: string) => path.resolve(pdir, cf)),
-    immutablePaths: (pSec.immutablePaths ?? []).map(String),
-    extraRules: (pSec.extraRules ?? []).map(String),
+    contextFiles: Array.isArray(pSec.contextFiles)
+      ? pSec.contextFiles.map((cf) => path.resolve(pdir, String(cf)))
+      : [],
+    immutablePaths: Array.isArray(pSec.immutablePaths) ? pSec.immutablePaths.map(String) : [],
+    extraRules: Array.isArray(pSec.extraRules) ? pSec.extraRules.map(String) : [],
     objective: {
       metric: String(objSec.metric),
       direction: (objSec.direction ?? "minimize") as Direction,
@@ -368,9 +443,11 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
       throughputMetric: objSec.throughputMetric ? String(objSec.throughputMetric) : undefined,
     },
     ime,
+    solver,
+    scorer,
     verifier: {
-      command: (evSec.command as string[]).map(String),
-      selfTestCommand: String(evSec.selfTestCommand),
+      command: verifierCommand,
+      selfTestCommand: evSec.selfTestCommand ? String(evSec.selfTestCommand) : undefined,
       stage1Budget: Number(evSec.stage1Budget ?? 10),
       stage1Seeds: String(evSec.stage1Seeds ?? "101,202"),
       stage1PruneRatio: Number(evSec.stage1PruneRatio ?? 1.35),
@@ -381,13 +458,13 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
       maxEvalConcurrency: Number(evSec.maxEvalConcurrency ?? 5),
       artifactFilename: evSec.artifactFilename ? String(evSec.artifactFilename) : undefined,
       extraVars: Object.fromEntries(
-        Object.entries(evSec.extraVars ?? {}).map(([k, v]) => [String(k), String(v)]),
+        Object.entries(asDict(evSec.extraVars)).map(([k, v]) => [String(k), String(v)]),
       ),
     },
     policy: {
-      forbiddenPatterns: (polSec.forbiddenPatterns ?? []).map(String),
+      forbiddenPatterns: Array.isArray(polSec.forbiddenPatterns) ? polSec.forbiddenPatterns.map(String) : [],
       commentPrefix: polSec.commentPrefix !== undefined ? String(polSec.commentPrefix) : "//",
-      requiredMarkers: (polSec.requiredMarkers ?? []).map(String),
+      requiredMarkers: Array.isArray(polSec.requiredMarkers) ? polSec.requiredMarkers.map(String) : [],
       codeLineSoftLimit:
         polSec.codeLineSoftLimit !== undefined ? Number(polSec.codeLineSoftLimit) : undefined,
       codeLineHardLimit:
@@ -402,9 +479,9 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
 
 export async function listProblems(): Promise<ProblemConfig[]> {
   if (!fs.existsSync(PROBLEMS_DIR)) return [];
-  const entries = fs.readdirSync(PROBLEMS_DIR, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
+  const entries = fs
+    .readdirSync(PROBLEMS_DIR, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
   const out: ProblemConfig[] = [];
   for (const ent of entries) {
     if (!ent.isDirectory()) continue;

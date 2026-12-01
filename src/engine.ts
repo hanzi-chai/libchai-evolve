@@ -19,19 +19,18 @@ import {
 } from "./evaluator.ts";
 import {
   AGENT_OUTPUT_SCHEMA,
-  META_DIRECTOR_SCHEMA,
-  SCOUT_OUTPUT_SCHEMA,
   buildBootstrapPrompt,
   buildIslandPrompt,
   buildMetaDirectorPrompt,
   buildScoutPrompt,
   buildSynthesisPrompt,
+  META_DIRECTOR_SCHEMA,
+  SCOUT_OUTPUT_SCHEMA,
 } from "./prompts.ts";
 import type {
   AgentTask,
   EvolutionMode,
   GenerationAudit,
-  HypothesisItem,
   Individual,
   IslandSpec,
   MetaDecisionKind,
@@ -40,13 +39,13 @@ import type {
   SynthesisSpec,
 } from "./types.ts";
 import {
-  RESULTS_DIR,
-  ROOT_DIR,
-  Semaphore,
   ensureDir,
   nowTimestamp,
+  RESULTS_DIR,
+  ROOT_DIR,
   readJsonIfExists,
   runTimestampSlug,
+  Semaphore,
   writeJsonAtomic,
 } from "./utils.ts";
 
@@ -140,7 +139,11 @@ function buildFallbackIslands(count: number): IslandSpec[] {
       title: "热点驱动大邻域破坏与重建",
       paradigm: "聚焦瓶颈变量簇的大邻域破坏-重建（LNS / ALNS）与精确子问题重排",
       mission: "以大尺度结构重组跳出单步局搜无法跨越的盆地壁垒，聚焦误差最集中的耦合子图。",
-      keyIdeas: ["定位高误差冲突簇做定向破坏", "构造高效率贪心或受限精确重建", "配合短程快速局搜吸收重建红利"],
+      keyIdeas: [
+        "定位高误差冲突簇做定向破坏",
+        "构造高效率贪心或受限精确重建",
+        "配合短程快速局搜吸收重建红利",
+      ],
       bornAtGen: 0,
       mode: "explore",
     },
@@ -149,7 +152,11 @@ function buildFallbackIslands(count: number): IslandSpec[] {
       title: "种群精英交叉与盆地漏斗筛选",
       paradigm: "多起点漏斗筛选 + 精英种群结构对齐交叉与路径重连（Memetic）",
       mission: "通过多初始盆地筛优与精英共识交叉降低跨种子方差，在全局盆地间传递优秀结构片段。",
-      keyIdeas: ["多起点分阶段淘汰筛选优质宏观盆地", "识别并保留精英解之间的共识结构", "对分歧变量执行冲突引导重组"],
+      keyIdeas: [
+        "多起点分阶段淘汰筛选优质宏观盆地",
+        "识别并保留精英解之间的共识结构",
+        "对分歧变量执行冲突引导重组",
+      ],
       bornAtGen: 0,
       mode: "explore",
     },
@@ -158,7 +165,11 @@ function buildFallbackIslands(count: number): IslandSpec[] {
       title: "平滑代理势能与链式复合移动",
       paradigm: "多温度平滑代理势能退火/回火 + 深度链式复合移动（Ejection Chain）",
       mission: "借助平滑连续/二次代理目标突破离散零梯度高原，并用多步复合移动解除强耦合死锁。",
-      keyIdeas: ["设计 O(1) 增量的平滑代理能量函数", "多温度副本协同退火兼顾探索与收敛", "引入多步链式弹射或联合双变量精确扫描"],
+      keyIdeas: [
+        "设计 O(1) 增量的平滑代理能量函数",
+        "多温度副本协同退火兼顾探索与收敛",
+        "引入多步链式弹射或联合双变量精确扫描",
+      ],
       bornAtGen: 0,
       mode: "explore",
     },
@@ -167,7 +178,11 @@ function buildFallbackIslands(count: number): IslandSpec[] {
       title: "结构分解与分层先验构造",
       paradigm: "问题核心子图提取 + 分层骨架构造 + 精细全目标收敛",
       mission: "先分离问题中起主导作用的强约束或高频核心子结构求高质量骨架，再扩展到完整目标联合优化。",
-      keyIdeas: ["提取高频或强约束核心子问题", "分层构造低冲突骨架再逐步引入全目标", "末端执行高精准全目标微调"],
+      keyIdeas: [
+        "提取高频或强约束核心子问题",
+        "分层构造低冲突骨架再逐步引入全目标",
+        "末端执行高精准全目标微调",
+      ],
       bornAtGen: 0,
       mode: "explore",
     },
@@ -332,7 +347,9 @@ export function planScout(
   writeJsonAtomic(path.join(scoutDir, "plan.json"), {
     task: (({ prompt: _omit, ...rest }) => rest)(task),
   });
-  log(`规划阶段 0A（Scout 自主侦察）：将生成 insights.md、tools/diagnose.ts 及 ${db.config.numIslands} 个正交初始岛屿...`);
+  log(
+    `规划阶段 0A（Scout 自主侦察）：将生成 insights.md、tools/diagnose.ts 及 ${db.config.numIslands} 个正交初始岛屿...`,
+  );
 
   return {
     runDir: db.runDir,
@@ -354,15 +371,16 @@ export function finishScout(db: IslandDB, log: (msg: string) => void = console.l
   if (raw && Array.isArray(raw.islands) && raw.islands.length >= 2) {
     const targetCount = db.config.numIslands;
     const rawIslands = raw.islands.slice(0, targetCount);
-    rawIslands.forEach((item: any, idx: number) => {
-      const slug = makeUniqueSlug(sanitizeSlug(item?.slug, `island_${idx}`), usedSlugs);
+    rawIslands.forEach((entry: unknown, idx: number) => {
+      const item = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      const slug = makeUniqueSlug(sanitizeSlug(String(item.slug ?? ""), `island_${idx}`), usedSlugs);
       parsedSpecs.push({
         idx,
         slug,
-        title: String(item?.title || `岛 ${idx}`),
-        paradigm: String(item?.paradigm || "自定义探索范式"),
-        mission: String(item?.mission || "围绕本岛范式探索最优解"),
-        keyIdeas: Array.isArray(item?.key_ideas) ? item.key_ideas.map(String) : [],
+        title: String(item.title || `岛 ${idx}`),
+        paradigm: String(item.paradigm || "自定义探索范式"),
+        mission: String(item.mission || "围绕本岛范式探索最优解"),
+        keyIdeas: Array.isArray(item.key_ideas) ? item.key_ideas.map(String) : [],
         bornAtGen: 0,
         mode: "explore",
       });
@@ -387,13 +405,16 @@ export function finishScout(db: IslandDB, log: (msg: string) => void = console.l
   }
 
   if (raw && Array.isArray(raw.hypotheses_backlog)) {
-    db.hypothesesBacklog = raw.hypotheses_backlog.map((h: any, idx: number) => ({
-      id: String(h?.id || `H${idx + 1}`),
-      title: String(h?.title || `备选假说 ${idx + 1}`),
-      rationale: String(h?.rationale || ""),
-      priority: h?.priority === "high" || h?.priority === "low" ? h.priority : "medium",
-      status: "pending",
-    }));
+    db.hypothesesBacklog = raw.hypotheses_backlog.map((entry: unknown, idx: number) => {
+      const h = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      return {
+        id: String(h.id || `H${idx + 1}`),
+        title: String(h.title || `备选假说 ${idx + 1}`),
+        rationale: String(h.rationale || ""),
+        priority: h.priority === "high" || h.priority === "low" ? h.priority : "medium",
+        status: "pending",
+      };
+    });
   }
 
   db.specs = parsedSpecs;
@@ -550,7 +571,7 @@ export async function finishBootstrap(
 
   const customDiag = baseRep.valid ? await runCustomDiagnoseTool(db, artOut) : "";
   if (customDiag) {
-    fs.writeFileSync(path.join(baseDir, "custom_diagnose.txt"), customDiag + "\n", "utf-8");
+    fs.writeFileSync(path.join(baseDir, "custom_diagnose.txt"), `${customDiag}\n`, "utf-8");
   }
 
   const baseInd: Individual = {
@@ -735,9 +756,7 @@ export function planMetaDirector(
   const progress = db.evaluateGenerationProgress(gen);
   const nextStagnant = progress.primaryImproved || progress.paretoExpanded ? 0 : db.stagnantStreak + 1;
   const mustRefresh =
-    gen < cfg.maxGenerations &&
-    nextStagnant >= cfg.refreshPatience &&
-    db.refreshCount < cfg.maxRefreshes;
+    gen < cfg.maxGenerations && nextStagnant >= cfg.refreshPatience && db.refreshCount < cfg.maxRefreshes;
   const canStopEarly =
     cfg.mode === "adaptive" &&
     gen >= cfg.minGenerations &&
@@ -817,9 +836,7 @@ export function finishMetaDirector(
     (progress.primaryImproved || progress.paretoExpanded ? 0 : db.stagnantStreak + 1);
   const mustRefresh =
     planRaw?.mustRefresh ??
-    (gen < cfg.maxGenerations &&
-      nextStagnant >= cfg.refreshPatience &&
-      db.refreshCount < cfg.maxRefreshes);
+    (gen < cfg.maxGenerations && nextStagnant >= cfg.refreshPatience && db.refreshCount < cfg.maxRefreshes);
   const canStopEarly =
     planRaw?.canStopEarly ??
     (cfg.mode === "adaptive" &&
@@ -852,17 +869,20 @@ export function finishMetaDirector(
 
   // 更新假说队列
   if (res && Array.isArray(res.hypotheses_backlog)) {
-    db.hypothesesBacklog = res.hypotheses_backlog.map((h: any, idx: number) => ({
-      id: String(h?.id || `H${idx + 1}`),
-      title: String(h?.title || `假说 ${idx + 1}`),
-      rationale: String(h?.rationale || ""),
-      priority: h?.priority === "high" || h?.priority === "low" ? h.priority : "medium",
-      status:
-        h?.status === "active" || h?.status === "validated" || h?.status === "falsified"
-          ? h.status
-          : "pending",
-      notes: typeof h?.notes === "string" ? h.notes : undefined,
-    }));
+    db.hypothesesBacklog = res.hypotheses_backlog.map((entry: unknown, idx: number) => {
+      const h = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      return {
+        id: String(h.id || `H${idx + 1}`),
+        title: String(h.title || `假说 ${idx + 1}`),
+        rationale: String(h.rationale || ""),
+        priority: h.priority === "high" || h.priority === "low" ? h.priority : "medium",
+        status:
+          h.status === "active" || h.status === "validated" || h.status === "falsified"
+            ? h.status
+            : "pending",
+        notes: typeof h.notes === "string" ? h.notes : undefined,
+      };
+    });
   }
 
   const hasHighPriorityPending = db.hypothesesBacklog.some(
@@ -886,8 +906,7 @@ export function finishMetaDirector(
     db.stagnantStreak = 0;
   } else if (
     canStopEarly &&
-    (metaDecision === "stop_to_synthesis" ||
-      (noveltyAssessment === "low" && !hasHighPriorityPending))
+    (metaDecision === "stop_to_synthesis" || (noveltyAssessment === "low" && !hasHighPriorityPending))
   ) {
     finalDecision = "stop_to_synthesis";
     finalReason = `自适应收敛停止（连续停滞 ${nextStagnant} 代，换血已用 ${db.refreshCount}/${cfg.maxRefreshes}，新颖度=${noveltyAssessment}）：${rationale}`;
@@ -909,11 +928,14 @@ export function finishMetaDirector(
     const updatedSpecs: IslandSpec[] = [];
     let replacedCount = 0;
 
+    const nextIslandsRaw = (res.next_islands as unknown[]).map((entry) =>
+      entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined,
+    );
+
     for (let slot = 0; slot < db.specs.length; slot++) {
       const oldSpec = db.specs[slot];
       const nextRaw =
-        (res.next_islands as any[]).find((x) => Number(x?.idx) === slot) ??
-        (res.next_islands as any[])[slot];
+        nextIslandsRaw.find((x) => x !== undefined && Number(x.idx) === slot) ?? nextIslandsRaw[slot];
 
       if (!nextRaw) {
         const keptSlug = makeUniqueSlug(oldSpec.slug, usedSlugs);
@@ -930,7 +952,7 @@ export function finishMetaDirector(
           reason: String(nextRaw.retire_reason || "Meta-Director 范式换血淘汰"),
         });
         const newSlug = makeUniqueSlug(
-          sanitizeSlug(nextRaw.slug, `fresh_${gen}_${slot}`),
+          sanitizeSlug(String(nextRaw.slug ?? ""), `fresh_${gen}_${slot}`),
           usedSlugs,
         );
         updatedSpecs.push({
@@ -944,7 +966,10 @@ export function finishMetaDirector(
           mode: "refresh",
         });
       } else if (action === "assign_simplify") {
-        const keepSlug = makeUniqueSlug(sanitizeSlug(nextRaw.slug || oldSpec.slug, oldSpec.slug), usedSlugs);
+        const keepSlug = makeUniqueSlug(
+          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
+          usedSlugs,
+        );
         updatedSpecs.push({
           idx: slot,
           slug: keepSlug,
@@ -956,7 +981,10 @@ export function finishMetaDirector(
           mode: "simplify",
         });
       } else {
-        const keepSlug = makeUniqueSlug(sanitizeSlug(nextRaw.slug || oldSpec.slug, oldSpec.slug), usedSlugs);
+        const keepSlug = makeUniqueSlug(
+          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
+          usedSlugs,
+        );
         updatedSpecs.push({
           idx: slot,
           slug: keepSlug,
@@ -1036,10 +1064,7 @@ export function planSynthesis(
   const donors = db.topDistinctParadigms(Math.min(3, db.specs.length));
   if (donors.length < 2) return null;
 
-  log(
-    "规划终极融合，入选异构供体：" +
-      donors.map((d) => `${d.id}(${db.formatBriefMetrics(d)})`).join(", "),
-  );
+  log(`规划终极融合，入选异构供体：${donors.map((d) => `${d.id}(${db.formatBriefMetrics(d)})`).join(", ")}`);
 
   let synthSpecs: SynthesisSpec[] = [...db.problem.synthesisVariants];
   if (db.config.numSynthesisVariants !== undefined) {

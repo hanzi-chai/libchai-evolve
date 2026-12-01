@@ -99,15 +99,31 @@ function roundTo(val: number, digits: number): number {
 
 /** Standard QWERTY finger (0..7) and hand ("L" | "R") layout for ergonomic diagnostics. */
 export const QWERTY_KEY_LAYOUT: Record<string, { hand: "L" | "R"; finger: number }> = {
-  q: { hand: "L", finger: 0 }, a: { hand: "L", finger: 0 }, z: { hand: "L", finger: 0 },
-  w: { hand: "L", finger: 1 }, s: { hand: "L", finger: 1 }, x: { hand: "L", finger: 1 },
-  e: { hand: "L", finger: 2 }, d: { hand: "L", finger: 2 }, c: { hand: "L", finger: 2 },
-  r: { hand: "L", finger: 3 }, f: { hand: "L", finger: 3 }, v: { hand: "L", finger: 3 },
-  t: { hand: "L", finger: 3 }, g: { hand: "L", finger: 3 }, b: { hand: "L", finger: 3 },
-  y: { hand: "R", finger: 4 }, h: { hand: "R", finger: 4 }, n: { hand: "R", finger: 4 },
-  u: { hand: "R", finger: 4 }, j: { hand: "R", finger: 4 }, m: { hand: "R", finger: 4 },
-  i: { hand: "R", finger: 5 }, k: { hand: "R", finger: 5 },
-  o: { hand: "R", finger: 6 }, l: { hand: "R", finger: 6 },
+  q: { hand: "L", finger: 0 },
+  a: { hand: "L", finger: 0 },
+  z: { hand: "L", finger: 0 },
+  w: { hand: "L", finger: 1 },
+  s: { hand: "L", finger: 1 },
+  x: { hand: "L", finger: 1 },
+  e: { hand: "L", finger: 2 },
+  d: { hand: "L", finger: 2 },
+  c: { hand: "L", finger: 2 },
+  r: { hand: "L", finger: 3 },
+  f: { hand: "L", finger: 3 },
+  v: { hand: "L", finger: 3 },
+  t: { hand: "L", finger: 3 },
+  g: { hand: "L", finger: 3 },
+  b: { hand: "L", finger: 3 },
+  y: { hand: "R", finger: 4 },
+  h: { hand: "R", finger: 4 },
+  n: { hand: "R", finger: 4 },
+  u: { hand: "R", finger: 4 },
+  j: { hand: "R", finger: 4 },
+  m: { hand: "R", finger: 4 },
+  i: { hand: "R", finger: 5 },
+  k: { hand: "R", finger: 5 },
+  o: { hand: "R", finger: 6 },
+  l: { hand: "R", finger: 6 },
   p: { hand: "R", finger: 7 },
 };
 
@@ -224,9 +240,7 @@ export function analyzeCollisions(opts: {
       count: n,
       avoidable: avoidableInBucket,
       weightedCollisions: roundTo(bucketWeightedColl, 4),
-      examples: sorted
-        .slice(0, 6)
-        .map((x) => (x.rawSeqKey ? `${x.text}(${x.rawSeqKey})` : x.text)),
+      examples: sorted.slice(0, 6).map((x) => (x.rawSeqKey ? `${x.text}(${x.rawSeqKey})` : x.text)),
     });
 
     // Credit distinct mutable elements participating in each distinct raw sequence in this colliding bucket
