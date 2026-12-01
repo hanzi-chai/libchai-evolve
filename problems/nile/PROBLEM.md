@@ -44,10 +44,11 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 - **统一命令行协议**：框架编译 `solver.rs` 后，按以下参数调用生成的可执行文件：
 
   ```bash
-  <solver> --data-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <mapping.txt> --meta <meta.json>
+  <solver> --data-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <mapping.txt> [--meta <meta.json>] [--init <init_mapping.txt>]
   ```
 
   - `--output`（必填）：写出最终动态字根映射文件。
+  - `--init`（可选）：热启动初始解文件路径（格式与 `--output` 一致）；在冷启动算法评测中不会传入，在极限求解模式下框架可传入精英解用于深水精修。
   - `--meta`（可选但推荐）：写出 JSON 遥测文件用于收敛诊断，例如：
 
     ```json

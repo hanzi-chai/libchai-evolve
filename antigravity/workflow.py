@@ -3,7 +3,8 @@
 libchai-evolve v3 的 Antigravity 原生 `run_workflow` 极薄桥接脚本。
 
 本文件不包含任何演化策略逻辑：Scout 侦察、Bootstrap 冷启动、动态岛屿、MAP-Elites、
-Meta-Director 元反思与自适应停滞/换血/收敛状态机、级联官方验证与报告生成
+Meta-Director 元反思与自适应停滞/换血/收敛状态机、实时倒计时（.clock/check_time.ts）、
+双目标（algorithm / solution）后台多核解池守护与全核冲刺、级联官方验证与报告生成
 全部由 TypeScript 核心引擎 `src/cli.ts step` 驱动。
 
 注意：优先使用 `Path.cwd().resolve()` 作为仓库根目录，以完整支持在独立 git worktree 中运行！
@@ -13,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,22 @@ CLI_TS = ROOT / "src" / "cli.ts"
 RAW_ARGS: dict[str, Any] = dict(args) if "args" in globals() and args else {}
 MODEL: str = str(RAW_ARGS.get("model", "inherit"))
 META_MODEL: str = str(RAW_ARGS.get("meta_model", MODEL))
+TIMEOUT_SCALE: float = float(RAW_ARGS.get("timeout_scale", 1.0))
+
+
+def _now_ms() -> float:
+    return time.time() * 1000.0
+
+
+def _fmt_secs(secs: float) -> str:
+    s = max(0, round(secs))
+    h, rem = divmod(s, 3600)
+    m, r = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{r:02d}s"
+    if m > 0:
+        return f"{m}m{r:02d}s"
+    return f"{r}s"
 
 
 async def run_ts_step(*step_args: str) -> dict[str, Any]:
@@ -54,14 +73,40 @@ async def run_ts_step(*step_args: str) -> dict[str, Any]:
     return json.loads(stdout_txt)
 
 
-async def execute_planned_tasks(tasks: list[dict[str, Any]], use_model: str = MODEL) -> None:
-    """并发执行计划中的 Agent 任务，并将结构化输出写入各任务的 resultFile。"""
+def _save_error_preserving_valid(result_file: Path, err_msg: str) -> None:
+    """超时或异常时保留 Agent 已落盘的有效业务 JSON，绝不覆盖损毁。"""
+    existing: dict[str, Any] | None = None
+    if result_file.exists():
+        try:
+            raw = json.loads(result_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        except Exception:
+            existing = None
+    if existing and any(not k.startswith("_") for k in existing):
+        existing["_warning"] = err_msg
+        result_file.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        result_file.write_text(
+            json.dumps({"_error": err_msg}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+
+async def execute_planned_tasks(
+    tasks: list[dict[str, Any]],
+    use_model: str = MODEL,
+    timeout_secs: float | None = None,
+    on_task_done: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> None:
+    """并发执行计划中的 Agent 任务，施加上限硬超时保护并将结构化输出写入各任务的 resultFile。"""
 
     async def _run_one(t: dict[str, Any]) -> None:
         prompt_text = Path(t["promptPath"]).read_text(encoding="utf-8")
         result_file = Path(t["resultFile"])
-        try:
-            res = await agent(
+
+        async def _invoke() -> Any:
+            return await agent(
                 prompt=prompt_text,
                 schema=t["schema"],
                 role=t["role"],
@@ -69,19 +114,40 @@ async def execute_planned_tasks(tasks: list[dict[str, Any]], use_model: str = MO
                 workspace="inherit",
                 model=use_model,
             )
+
+        try:
+            if timeout_secs is not None and timeout_secs > 0:
+                res = await asyncio.wait_for(_invoke(), timeout=timeout_secs)
+            else:
+                res = await _invoke()
             data = res if isinstance(res, dict) else {"raw": res}
             result_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except TimeoutError:
+            msg = f"Antigravity 任务 {t['taskId']} 达到阶段上限（{_fmt_secs(timeout_secs or 0)}）已截断收尾"
+            log(f"  [阶段超时] {msg}")
+            _save_error_preserving_valid(result_file, msg)
         except Exception as exc:
             log(f"  [AGENT 错误] {t['taskId']}: {exc}")
-            result_file.write_text(
-                json.dumps({"_error": str(exc)}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _save_error_preserving_valid(result_file, str(exc))
+
+        if on_task_done is not None:
+            try:
+                await on_task_done(t)
+            except Exception as cb_exc:
+                log(f"  [回调警告] {t['taskId']}: {cb_exc}")
 
     if len(tasks) == 1:
         await _run_one(tasks[0])
     elif len(tasks) > 1:
         await parallel(tasks, _run_one)
+
+
+def _map_island_mode_to_foundry_role(mode: str) -> str:
+    if mode in ("breaker", "refine"):
+        return mode
+    if mode in ("explore", "refresh"):
+        return "explore"
+    return "general"
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +162,21 @@ init_args: list[str] = [
     f"antigravity:{MODEL}",
     "--meta-agent",
     f"antigravity:{META_MODEL}",
+    "--timeout-scale",
+    str(TIMEOUT_SCALE),
 ]
+if RAW_ARGS.get("goal"):
+    init_args.extend(["--goal", str(RAW_ARGS["goal"])])
+if RAW_ARGS.get("wall_budget") is not None:
+    init_args.extend(["--wall-budget", str(RAW_ARGS["wall_budget"])])
+if RAW_ARGS.get("cores") is not None:
+    init_args.extend(["--cores", str(RAW_ARGS["cores"])])
+if RAW_ARGS.get("sprint_ratio") is not None:
+    init_args.extend(["--sprint-ratio", str(RAW_ARGS["sprint_ratio"])])
+if RAW_ARGS.get("pool_size") is not None:
+    init_args.extend(["--pool-size", str(RAW_ARGS["pool_size"])])
+if RAW_ARGS.get("allow_multithread") is True:
+    init_args.append("--allow-multithread")
 if RAW_ARGS.get("mode"):
     init_args.extend(["--mode", str(RAW_ARGS["mode"])])
 if RAW_ARGS.get("run_name"):
@@ -151,78 +231,382 @@ if RAW_ARGS.get("sync_best_to_target") is True:
     init_args.append("--sync-best")
 
 init_info = await run_ts_step(*init_args)
-RUN_DIR = init_info["runDir"]
-log(f"工作目录 ROOT={ROOT} | 运行目录 RUN_DIR={RUN_DIR}")
+RUN_DIR: str = init_info["runDir"]
+GOAL: str = str(init_info.get("goal", "algorithm"))
+IS_SOLUTION: bool = GOAL == "solution"
+CORES: int = int(init_info.get("cores", 4))
+BG_CORES: int = int(init_info.get("bgCores", max(1, CORES - 1)))
+EVAL_CORES: int = int(init_info.get("evalCores", 1))
+DEADLINE_MS: float | None = (
+    float(init_info["deadlineAtMs"]) if init_info.get("deadlineAtMs") is not None else None
+)
+SPRINT_RESERVE_SECS: int = int(init_info.get("sprintReserveSecs", 0)) if IS_SOLUTION else 0
+EVO_CUTOFF_MS: float | None = (
+    (DEADLINE_MS - SPRINT_RESERVE_SECS * 1000.0) if DEADLINE_MS is not None else None
+)
+SCHED: dict[str, int] = dict(init_info.get("schedule") or {})
+
+log(
+    f"工作目录 ROOT={ROOT} | 运行目录 RUN_DIR={RUN_DIR} | goal={GOAL} | "
+    f"阶段上限: 0A={_fmt_secs(SCHED.get('scoutTimeoutSecs', 780))}, "
+    f"0B={_fmt_secs(SCHED.get('bootstrapTimeoutSecs', 720))}, "
+    f"单代={_fmt_secs(SCHED.get('islandTimeoutSecs', 900))}, "
+    f"Meta={_fmt_secs(SCHED.get('metaTimeoutSecs', 480))}"
+)
+
+
+def remaining_wall_secs() -> float:
+    if DEADLINE_MS is None:
+        return float("inf")
+    return max(0.0, (DEADLINE_MS - _now_ms()) / 1000.0)
+
+
+def secs_before_evo_cutoff() -> float:
+    if EVO_CUTOFF_MS is None:
+        return float("inf")
+    return max(0.0, (EVO_CUTOFF_MS - _now_ms()) / 1000.0)
+
+
+def cap_stage_budget(default_secs: int, fraction_of_remaining: float = 1.0, reserve_margin: int = 0) -> int:
+    rem = secs_before_evo_cutoff()
+    if rem == float("inf"):
+        return max(60, int(default_secs))
+    avail = max(60, int(rem * fraction_of_remaining) - reserve_margin)
+    return max(60, min(int(default_secs), avail))
+
 
 # ---------------------------------------------------------------------------
-# Phase 0A: Scout 自主问题侦察（若未完成）
+# solution 模式：启动后台多核解池求解工厂守护进程（TS 单写者）
 # ---------------------------------------------------------------------------
-if not init_info.get("scoutCompleted"):
-    scout_plan = await run_ts_step("plan-scout", "--run-dir", RUN_DIR)
-    if scout_plan.get("tasks"):
-        phase(scout_plan["phaseLabel"])
-        await execute_planned_tasks(scout_plan["tasks"], use_model=META_MODEL)
-        await run_ts_step("finish-scout", "--run-dir", RUN_DIR)
+daemon_proc: asyncio.subprocess.Process | None = None
+daemon_log_task: asyncio.Task[None] | None = None
 
-# ---------------------------------------------------------------------------
-# Phase 0B: Bootstrap 零基线冷启动 / 外部基线官方验证
-# ---------------------------------------------------------------------------
+
+async def _pump_daemon_stderr(proc: asyncio.subprocess.Process) -> None:
+    assert proc.stderr is not None
+    while True:
+        raw = await proc.stderr.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", errors="replace").rstrip()
+        if line:
+            log(line)
+
+
+if IS_SOLUTION:
+    daemon_proc = await asyncio.create_subprocess_exec(
+        "bun",
+        str(CLI_TS),
+        "step",
+        "foundry-daemon",
+        "--run-dir",
+        RUN_DIR,
+        "--timeout-scale",
+        str(TIMEOUT_SCALE),
+        cwd=str(ROOT),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    daemon_log_task = asyncio.create_task(_pump_daemon_stderr(daemon_proc))
+    await asyncio.sleep(1.0)
+
+
 baseline_summary = ""
-if not init_info.get("bootstrapCompleted"):
-    boot_plan = await run_ts_step("plan-bootstrap", "--run-dir", RUN_DIR)
-    if boot_plan.get("tasks"):
-        phase(boot_plan["phaseLabel"])
-        await execute_planned_tasks(boot_plan["tasks"], use_model=MODEL)
-    else:
-        phase("Phase 0B: 外部参考基线官方验证")
-    boot_res = await run_ts_step("finish-bootstrap", "--run-dir", RUN_DIR)
-    baseline_summary = boot_res.get("baselineSummary", "")
-
-# ---------------------------------------------------------------------------
-# Phases 1..M: 动态多岛演化 + 每代 Meta-Director 元反思与自适应收敛
-# ---------------------------------------------------------------------------
 last_summary: dict[str, Any] = {}
 stop_info: dict[str, Any] = {}
-if not init_info.get("stoppedEarly"):
-    cap = (
-        int(init_info["generations"])
-        if init_info.get("mode") == "fixed"
-        else int(init_info["maxGenerations"])
-    )
-    for gen in range(int(init_info["completedGenerations"]) + 1, cap + 1):
-        plan = await run_ts_step("plan-gen", "--run-dir", RUN_DIR, "--gen", str(gen))
-        phase(plan["phaseLabel"])
-        await execute_planned_tasks(plan["tasks"], use_model=MODEL)
-        last_summary = await run_ts_step("finish-gen", "--run-dir", RUN_DIR, "--gen", str(gen))
+final_info: dict[str, Any] = {}
 
-        meta_plan = await run_ts_step("plan-meta", "--run-dir", RUN_DIR, "--gen", str(gen))
-        phase(meta_plan["phaseLabel"])
-        await execute_planned_tasks(meta_plan["tasks"], use_model=META_MODEL)
-        stop_info = await run_ts_step("finish-meta", "--run-dir", RUN_DIR, "--gen", str(gen))
-        if stop_info.get("shouldStop"):
-            log(f"Meta-Director 决定结束多岛迭代：{stop_info.get('reason', '')}")
-            break
+try:
+    # -----------------------------------------------------------------------
+    # Phase 0A: Scout 自主问题侦察（若未完成）
+    # -----------------------------------------------------------------------
+    if not init_info.get("scoutCompleted") and secs_before_evo_cutoff() > 90:
+        scout_cap = cap_stage_budget(
+            SCHED.get("scoutTimeoutSecs", 780),
+            fraction_of_remaining=0.45 if IS_SOLUTION else 1.0,
+        )
+        scout_plan = await run_ts_step(
+            "plan-scout",
+            "--run-dir",
+            RUN_DIR,
+            "--stage-budget",
+            str(scout_cap),
+            "--timeout-scale",
+            str(TIMEOUT_SCALE),
+        )
+        if scout_plan.get("tasks"):
+            phase(f"{scout_plan['phaseLabel']}（时间上限 {_fmt_secs(scout_cap)}）")
+            await execute_planned_tasks(
+                scout_plan["tasks"],
+                use_model=META_MODEL,
+                timeout_secs=float(scout_cap),
+            )
+            await run_ts_step("finish-scout", "--run-dir", RUN_DIR)
 
-# ---------------------------------------------------------------------------
-# 最终阶段：跨岛正交融合与极简消融重铸
-# ---------------------------------------------------------------------------
-if init_info.get("includeSynthesisPhase") and not init_info.get("synthesisCompleted"):
-    synth_plan = await run_ts_step("plan-synthesis", "--run-dir", RUN_DIR)
-    if synth_plan.get("tasks"):
-        phase(synth_plan["phaseLabel"])
-        await execute_planned_tasks(synth_plan["tasks"], use_model=MODEL)
-        last_summary = await run_ts_step("finish-synthesis", "--run-dir", RUN_DIR)
+    # -----------------------------------------------------------------------
+    # Phase 0B: Bootstrap 零基线冷启动 / 外部基线官方验证（含最多 2 次自动重试）
+    # -----------------------------------------------------------------------
+    if not init_info.get("bootstrapCompleted"):
+        retry_hint = ""
+        for attempt in range(1, 3):
+            if secs_before_evo_cutoff() <= 90:
+                break
+            boot_cap = cap_stage_budget(
+                SCHED.get("bootstrapTimeoutSecs", 720),
+                fraction_of_remaining=0.5 if IS_SOLUTION else 1.0,
+            )
+            boot_args = [
+                "plan-bootstrap",
+                "--run-dir",
+                RUN_DIR,
+                "--stage-budget",
+                str(boot_cap),
+                "--timeout-scale",
+                str(TIMEOUT_SCALE),
+            ]
+            if attempt > 1:
+                boot_args.append("--reset-bootstrap")
+                if retry_hint:
+                    boot_args.extend(["--retry-hint", retry_hint])
+            boot_plan = await run_ts_step(*boot_args)
+            if boot_plan.get("tasks"):
+                suffix = f"（第 {attempt} 次重试）" if attempt > 1 else ""
+                phase(f"{boot_plan['phaseLabel']}{suffix}（时间上限 {_fmt_secs(boot_cap)}）")
+                await execute_planned_tasks(
+                    boot_plan["tasks"],
+                    use_model=MODEL,
+                    timeout_secs=float(boot_cap),
+                )
+            else:
+                phase("Phase 0B: 外部参考基线官方验证")
+            fin_boot_args = ["finish-bootstrap", "--run-dir", RUN_DIR]
+            if IS_SOLUTION:
+                fin_boot_args.extend(["--seed-concurrency", str(min(2, EVAL_CORES))])
+            boot_res = await run_ts_step(*fin_boot_args)
+            baseline_summary = boot_res.get("baselineSummary", "")
+            if boot_res.get("valid"):
+                break
+            retry_hint = str(boot_res.get("error") or "未产出合法基线文件")
+            if attempt < 2 and secs_before_evo_cutoff() > 180:
+                log(f"[Phase 0B 门禁] 第 {attempt} 次基线未通过（{retry_hint[:120]}），自动发起重试...")
+
+    # -----------------------------------------------------------------------
+    # Phases 1..M: 动态多岛演化 + 每代 Meta-Director 元反思与自适应收敛
+    # -----------------------------------------------------------------------
+    if not init_info.get("stoppedEarly"):
+        cap = (
+            int(init_info["generations"])
+            if init_info.get("mode") == "fixed"
+            else int(init_info["maxGenerations"])
+        )
+        for gen in range(int(init_info["completedGenerations"]) + 1, cap + 1):
+            if secs_before_evo_cutoff() < 120:
+                log(
+                    f"[总控] 距演化截止/冲刺窗口不足 120s（剩余 {_fmt_secs(remaining_wall_secs())}），结束新代数派发。"
+                )
+                break
+
+            island_cap = cap_stage_budget(
+                SCHED.get("islandTimeoutSecs", 900),
+                reserve_margin=45 if IS_SOLUTION else 0,
+            )
+            plan = await run_ts_step(
+                "plan-gen",
+                "--run-dir",
+                RUN_DIR,
+                "--gen",
+                str(gen),
+                "--stage-budget",
+                str(island_cap),
+                "--timeout-scale",
+                str(TIMEOUT_SCALE),
+            )
+            best_hint = (
+                f"，当前最优解={plan['bestObjective']}"
+                if IS_SOLUTION and plan.get("bestObjective") is not None
+                else ""
+            )
+            phase(f"{plan['phaseLabel']}（本代上限 {_fmt_secs(island_cap)}{best_hint}）")
+
+            if IS_SOLUTION:
+                await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", str(BG_CORES))
+
+            async def _on_island_done(task: dict[str, Any]) -> None:
+                if not IS_SOLUTION or remaining_wall_secs() <= 30:
+                    return
+                cand_path = Path(task["candidatePath"])
+                if not cand_path.exists():
+                    return
+                await run_ts_step(
+                    "foundry-control",
+                    "--run-dir",
+                    RUN_DIR,
+                    "--stream-id",
+                    str(task.get("individualId") or task["taskId"]),
+                    "--stream-name",
+                    str(task.get("islandSlug") or task["taskId"]),
+                    "--stream-code",
+                    str(cand_path),
+                    "--stream-role",
+                    _map_island_mode_to_foundry_role(str(task.get("islandMode") or "explore")),
+                )
+
+            await execute_planned_tasks(
+                plan["tasks"],
+                use_model=MODEL,
+                timeout_secs=float(island_cap),
+                on_task_done=_on_island_done if IS_SOLUTION else None,
+            )
+
+            if remaining_wall_secs() <= 25:
+                break
+
+            if IS_SOLUTION:
+                await run_ts_step(
+                    "foundry-control",
+                    "--run-dir",
+                    RUN_DIR,
+                    "--cores",
+                    str(max(1, BG_CORES - EVAL_CORES)),
+                )
+            fin_gen_args = ["finish-gen", "--run-dir", RUN_DIR, "--gen", str(gen)]
+            if IS_SOLUTION:
+                fin_gen_args.extend(["--seed-concurrency", str(min(3, EVAL_CORES))])
+            last_summary = await run_ts_step(*fin_gen_args)
+            if IS_SOLUTION:
+                await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", str(BG_CORES))
+
+            if secs_before_evo_cutoff() < 90:
+                break
+
+            meta_cap = cap_stage_budget(
+                SCHED.get("metaTimeoutSecs", 480),
+                reserve_margin=30 if IS_SOLUTION else 0,
+            )
+            meta_plan = await run_ts_step(
+                "plan-meta",
+                "--run-dir",
+                RUN_DIR,
+                "--gen",
+                str(gen),
+                "--stage-budget",
+                str(meta_cap),
+                "--timeout-scale",
+                str(TIMEOUT_SCALE),
+            )
+            phase(f"{meta_plan['phaseLabel']}（上限 {_fmt_secs(meta_cap)}）")
+            await execute_planned_tasks(
+                meta_plan["tasks"],
+                use_model=META_MODEL,
+                timeout_secs=float(meta_cap),
+            )
+            stop_info = await run_ts_step("finish-meta", "--run-dir", RUN_DIR, "--gen", str(gen))
+            if stop_info.get("shouldStop"):
+                log(f"Meta-Director 决定结束多岛迭代：{stop_info.get('reason', '')}")
+                break
+
+    # -----------------------------------------------------------------------
+    # 最终阶段：跨岛正交融合与极简消融重铸
+    # -----------------------------------------------------------------------
+    if (
+        init_info.get("includeSynthesisPhase")
+        and not init_info.get("synthesisCompleted")
+        and secs_before_evo_cutoff() >= (150 if IS_SOLUTION else 120)
+    ):
+        synth_cap = cap_stage_budget(
+            SCHED.get("synthesisTimeoutSecs", 900),
+            reserve_margin=45 if IS_SOLUTION else 0,
+        )
+        synth_plan = await run_ts_step(
+            "plan-synthesis",
+            "--run-dir",
+            RUN_DIR,
+            "--stage-budget",
+            str(synth_cap),
+            "--timeout-scale",
+            str(TIMEOUT_SCALE),
+        )
+        if synth_plan.get("tasks"):
+            phase(f"{synth_plan['phaseLabel']}（上限 {_fmt_secs(synth_cap)}）")
+            await execute_planned_tasks(
+                synth_plan["tasks"],
+                use_model=MODEL,
+                timeout_secs=float(synth_cap),
+            )
+            if remaining_wall_secs() > 25:
+                if IS_SOLUTION:
+                    await run_ts_step(
+                        "foundry-control",
+                        "--run-dir",
+                        RUN_DIR,
+                        "--cores",
+                        str(max(1, BG_CORES - EVAL_CORES)),
+                    )
+                fin_synth_args = ["finish-synthesis", "--run-dir", RUN_DIR]
+                if IS_SOLUTION:
+                    fin_synth_args.extend(["--seed-concurrency", str(min(3, EVAL_CORES))])
+                last_summary = await run_ts_step(*fin_synth_args)
+
+    # -----------------------------------------------------------------------
+    # solution 模式终极全核冲刺期 / algorithm 模式最终收尾
+    # -----------------------------------------------------------------------
+    if IS_SOLUTION and daemon_proc is not None:
+        if remaining_wall_secs() > 10:
+            phase(
+                f"终极全核冲刺（释放全部 {CORES}/{CORES} 核 | 剩余 {_fmt_secs(remaining_wall_secs())}）"
+            )
+            await run_ts_step(
+                "foundry-control",
+                "--run-dir",
+                RUN_DIR,
+                "--cores",
+                str(CORES),
+                "--sprint",
+                "--sync-db",
+            )
+        else:
+            await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--stop")
+
+        await daemon_proc.wait()
+        if daemon_log_task is not None:
+            await daemon_log_task
+        daemon_proc = None
+        daemon_log_task = None
+
+    final_info = await run_ts_step("finalize", "--run-dir", RUN_DIR)
+finally:
+    if daemon_proc is not None:
+        try:
+            await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--stop")
+            await asyncio.wait_for(daemon_proc.wait(), timeout=20.0)
+        except Exception:
+            try:
+                daemon_proc.terminate()
+                await asyncio.wait_for(daemon_proc.wait(), timeout=5.0)
+            except Exception:
+                daemon_proc.kill()
+        if daemon_log_task is not None:
+            daemon_log_task.cancel()
 
 print("\n================================================================")
-print(f"Meta-Evolve 自适应演化完成 — 问题: {init_info['problemName']}（mode={init_info.get('mode')}）")
+print(
+    f"Meta-Evolve 自适应演化完成 — 问题: {init_info['problemName']}（goal={GOAL}, mode={init_info.get('mode')}）"
+)
 print(f"运行目录:  {RUN_DIR}")
 print(f"演化报告:  {init_info['reportPath']}")
 if baseline_summary:
     print(f"初始基线:  {baseline_summary}")
 if stop_info.get("reason"):
     print(f"停止依据:  {stop_info['reason']}")
-if last_summary.get("championId"):
-    print(f"全局冠军:  {last_summary['championId']} | {last_summary.get('championSummary', '')}")
-if last_summary.get("bestCodePath"):
-    print(f"冠军代码:  {last_summary['bestCodePath']}")
+if final_info.get("bestPoolObjective") is not None:
+    print(f"全局最优解: {final_info['bestPoolObjective']}")
+    if final_info.get("championArtifactPath"):
+        print(f"冠军解文件: {final_info['championArtifactPath']}")
+champ_id = final_info.get("championId") or last_summary.get("championId")
+champ_sum = final_info.get("championSummary") or last_summary.get("championSummary", "")
+best_code = final_info.get("bestCodePath") or last_summary.get("bestCodePath")
+if champ_id:
+    print(f"算法冠军:  {champ_id} | {champ_sum}")
+if best_code:
+    print(f"冠军代码:  {best_code}")
 print("================================================================")

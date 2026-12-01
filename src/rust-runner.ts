@@ -74,6 +74,7 @@ export async function compileRustSolver(opts: {
   workDir: string;
   binaryName?: string;
   compileTimeoutSecs?: number;
+  signal?: AbortSignal;
 }): Promise<CompileResult> {
   const rustc = findRustc();
   const srcDir = path.join(opts.workDir, "src");
@@ -109,9 +110,13 @@ export async function compileRustSolver(opts: {
     ],
     cwd: opts.workDir,
     timeoutSecs: compileTimeoutSecs,
+    signal: opts.signal,
   });
   const compileSecs = (performance.now() - t0) / 1000;
 
+  if (proc.aborted) {
+    return { ok: false, binPath: null, compileSecs, message: "编译因到达预算截止被取消。" };
+  }
   if (proc.timedOut) {
     return { ok: false, binPath: null, compileSecs, message: `编译超时（>${compileTimeoutSecs}s）。` };
   }
@@ -128,7 +133,7 @@ export async function compileRustSolver(opts: {
 
 /**
  * 按统一 CLI 协议以指定随机种子与外部墙钟预算运行已编译的求解器二进制。
- * 协议参数：--data-dir <dir> --time-budget <sec> --seed <u64> --threads <N> --output <file> --meta <json>
+ * 协议参数：--data-dir <dir> --time-budget <sec> --seed <u64> --threads <N> --output <file> [--meta <json>] [--init <file>] [--init-mate <file>] [--init-dir <dir>]
  */
 export async function runRustSolverSeed(opts: {
   binPath: string;
@@ -138,7 +143,11 @@ export async function runRustSolverSeed(opts: {
   threads?: number;
   workDir: string;
   outputFilename?: string;
+  initSolutionPath?: string;
+  initMatePath?: string;
+  initDirPath?: string;
   extraArgs?: string[];
+  signal?: AbortSignal;
 }): Promise<SeedRunResult> {
   const threads = opts.threads ?? 1;
   const outputPath = path.join(opts.workDir, opts.outputFilename ?? `solution_seed_${opts.seed}.txt`);
@@ -158,6 +167,9 @@ export async function runRustSolverSeed(opts: {
     outputPath,
     "--meta",
     metaPath,
+    ...(opts.initSolutionPath ? ["--init", opts.initSolutionPath] : []),
+    ...(opts.initMatePath ? ["--init-mate", opts.initMatePath] : []),
+    ...(opts.initDirPath ? ["--init-dir", opts.initDirPath] : []),
     ...(opts.extraArgs ?? []),
   ];
 
@@ -166,8 +178,20 @@ export async function runRustSolverSeed(opts: {
     cmd: [opts.binPath, ...cliArgs],
     cwd: opts.workDir,
     timeoutSecs: hardTimeoutSecs,
+    signal: opts.signal,
   });
   const wallSecs = (performance.now() - t0) / 1000;
+
+  if (proc.aborted) {
+    return {
+      ok: false,
+      seed: opts.seed,
+      wallSecs,
+      outputPath,
+      meta: {},
+      error: "运行因到达全局墙钟预算截止而取消。",
+    };
+  }
 
   if (proc.timedOut) {
     return {

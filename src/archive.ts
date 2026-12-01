@@ -11,6 +11,7 @@ import path from "node:path";
 import { classifyMapElitesAxis, isObjectiveBetter, orientMetric } from "./problem.ts";
 import type {
   EvalReport,
+  FoundrySummary,
   GenerationAudit,
   HypothesisItem,
   Individual,
@@ -18,10 +19,12 @@ import type {
   PersistedState,
   ProblemConfig,
   RunSettings,
+  SolutionPoolState,
 } from "./types.ts";
 import {
   countFileLines,
   ensureDir,
+  formatDurationSecs,
   formatMetricValue,
   nowTimestamp,
   readJsonIfExists,
@@ -63,6 +66,10 @@ export class IslandDB {
   stoppedEarly = false;
   stopReason = "";
   synthesisCompleted = false;
+  runCompleted = false;
+  startedAtMs?: number;
+  deadlineAtMs?: number;
+  foundrySummary?: FoundrySummary;
   audits: GenerationAudit[] = [];
   individuals: Record<string, Individual> = {};
 
@@ -91,7 +98,7 @@ export class IslandDB {
   save(): void {
     this.ensureWorkspaceDirs();
     const payload: PersistedState = {
-      schemaVersion: 4,
+      schemaVersion: 5,
       problemName: this.problem.name,
       config: this.config,
       specs: this.specs,
@@ -106,6 +113,10 @@ export class IslandDB {
       stoppedEarly: this.stoppedEarly,
       stopReason: this.stopReason,
       synthesisCompleted: this.synthesisCompleted,
+      runCompleted: this.runCompleted,
+      startedAtMs: this.startedAtMs,
+      deadlineAtMs: this.deadlineAtMs,
+      foundrySummary: this.foundrySummary,
       audits: this.audits,
       individuals: this.individuals,
     };
@@ -122,7 +133,15 @@ export class IslandDB {
   static load(runDir: string, problem: ProblemConfig): IslandDB {
     const statePath = path.join(path.resolve(runDir), "state.json");
     const raw = JSON.parse(fs.readFileSync(statePath, "utf-8")) as PersistedState;
-    const db = new IslandDB(runDir, problem, raw.config, raw.specs ?? []);
+    const normalizedConfig: RunSettings = {
+      ...raw.config,
+      goal: raw.config.goal ?? "algorithm",
+      cores: raw.config.cores ?? Math.max(1, raw.config.maxEvalConcurrency ?? 4),
+      sprintRatio: raw.config.sprintRatio ?? 0.2,
+      poolSize: raw.config.poolSize ?? 24,
+      allowMultithread: raw.config.allowMultithread ?? false,
+    };
+    const db = new IslandDB(runDir, problem, normalizedConfig, raw.specs ?? []);
     db.retiredSpecs = raw.retiredSpecs ?? [];
     db.hypothesesBacklog = raw.hypothesesBacklog ?? [];
     db.scoutCompleted = Boolean(raw.scoutCompleted);
@@ -134,6 +153,10 @@ export class IslandDB {
     db.stoppedEarly = Boolean(raw.stoppedEarly);
     db.stopReason = String(raw.stopReason ?? "");
     db.synthesisCompleted = Boolean(raw.synthesisCompleted);
+    db.runCompleted = Boolean(raw.runCompleted);
+    db.startedAtMs = raw.startedAtMs;
+    db.deadlineAtMs = raw.deadlineAtMs;
+    db.foundrySummary = raw.foundrySummary;
     db.audits = raw.audits ?? [];
     db.individuals = raw.individuals ?? {};
     return db;
@@ -191,10 +214,35 @@ export class IslandDB {
     return cands[0];
   }
 
+  /** 基准吞吐参考（优先取 baseline 吞吐，缺失时取全局中位吞吐，用于方案无关的相对效率计算） */
+  referenceMovesPerSec(): number {
+    const baseMps = this.baseline()?.metrics.moves_per_sec;
+    if (baseMps && Number.isFinite(baseMps) && baseMps > 0) return baseMps;
+    const all = Object.values(this.individuals)
+      .map((i) => i.metrics.moves_per_sec)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0)
+      .sort((a, b) => a - b);
+    return all.length > 0 ? all[Math.floor(all.length / 2)] : 0;
+  }
+
+  /** 计算相对基线吞吐倍率（方案无关） */
+  computeThroughputRatio(ind: Individual): number {
+    const mps = ind.metrics.moves_per_sec;
+    if (!mps || !Number.isFinite(mps) || mps <= 0) return 0;
+    const ref = this.referenceMovesPerSec();
+    return ref > 0 ? Math.round((mps / ref) * 100) / 100 : 1.0;
+  }
+
   mapElitesCell(ind: Individual): string {
     if (this.problem.mapElitesAxes.length === 0) return `island_${ind.islandSlug}`;
     return this.problem.mapElitesAxes
-      .map((ax) => classifyMapElitesAxis(ax, ind.metrics[ax.metric]))
+      .map((ax) => {
+        const val =
+          ax.metric === "throughput_ratio"
+            ? (ind.metrics.throughput_ratio ?? this.computeThroughputRatio(ind))
+            : ind.metrics[ax.metric];
+        return classifyMapElitesAxis(ax, val);
+      })
       .join("|");
   }
 
@@ -220,8 +268,8 @@ export class IslandDB {
   }
 
   /**
-   * 计算 3 维帕累托前沿：(主目标[定向越小越好], code_lines[越小越好], seed_spread[越小越好])。
-   * 仅纳入主目标与全局最优差距在合理容忍范围内的有效候选，避免“极短但极差的代码”伪占前沿。
+   * 计算 4 维帕累托前沿：(主目标[越小越好], code_lines[越小越好], seed_spread[越小越好], 评估吞吐[越大越好])。
+   * 仅纳入主目标与全局最优差距在合理容忍范围内的有效候选，既鼓励各范式协同提速与代码精简，又避免「快而差」伪占前沿。
    */
   paretoFrontier(maxGen?: number): Individual[] {
     const valids = this.validIndividuals(maxGen).filter(
@@ -230,17 +278,22 @@ export class IslandDB {
     if (valids.length === 0) return [];
     const dir = this.problem.objective.direction;
     const bestOriented = orientMetric(dir, valids[0].primaryMetric);
-    const tolerance = Math.max(Math.abs(bestOriented) * 0.05, 4.0);
+    const tolerance = Math.max(Math.abs(bestOriented) * 0.06, 5.0);
 
     const eligible = valids.filter((i) => orientMetric(dir, i.primaryMetric) <= bestOriented + tolerance);
 
-    const vec = (i: Individual & { primaryMetric: number }): [number, number, number] => [
+    const vec = (i: Individual & { primaryMetric: number }): [number, number, number, number] => [
       orientMetric(dir, i.primaryMetric),
       i.codeLines || 999999,
       i.metrics.seed_spread ?? 999999,
+      -(i.metrics.moves_per_sec ?? 0),
     ];
-    const dominates = (a: [number, number, number], b: [number, number, number]): boolean =>
-      a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && (a[0] < b[0] || a[1] < b[1] || a[2] < b[2]);
+    const dominates = (a: [number, number, number, number], b: [number, number, number, number]): boolean =>
+      a[0] <= b[0] &&
+      a[1] <= b[1] &&
+      a[2] <= b[2] &&
+      a[3] <= b[3] &&
+      (a[0] < b[0] || a[1] < b[1] || a[2] < b[2] || a[3] < b[3]);
 
     const front: Individual[] = [];
     for (const cand of eligible) {
@@ -248,8 +301,79 @@ export class IslandDB {
       const isDom = eligible.some((other) => other.id !== cand.id && dominates(vec(other), vc));
       if (!isDom) front.push(cand);
     }
+
+    // solution 模式下额外保护已实测能直接打破历史最优的热启动破壁者（避免因冷启动略弱而被完全挤出视野）
+    if (this.config.goal === "solution") {
+      const warmBreakers = valids.filter((i) => {
+        if (typeof i.warmDelta !== "number" || !Number.isFinite(i.warmDelta)) return false;
+        return dir === "minimize" ? i.warmDelta < 0 : i.warmDelta > 0;
+      });
+      warmBreakers.sort((a, b) => {
+        const da = dir === "minimize" ? (a.warmDelta ?? 0) : -(a.warmDelta ?? 0);
+        const db = dir === "minimize" ? (b.warmDelta ?? 0) : -(b.warmDelta ?? 0);
+        return da - db;
+      });
+      for (const wb of warmBreakers.slice(0, 2)) {
+        if (!front.some((f) => f.id === wb.id)) front.push(wb);
+      }
+    }
+
     front.sort((a, b) => this.compareIndividuals(a, b));
     return front;
+  }
+
+  /** 计算两份候选源码的归一化非注释行 Jaccard 相似度（0~1），用于方案无关的跨岛基因同质化审计 */
+  computeCodeSimilarity(pathA: string, pathB: string): number {
+    try {
+      if (!fs.existsSync(pathA) || !fs.existsSync(pathB)) return 0;
+      const toSet = (p: string) =>
+        new Set(
+          fs
+            .readFileSync(p, "utf-8")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.length > 10 && !l.startsWith("//") && !l.startsWith("#")),
+        );
+      const sa = toSet(pathA);
+      const sb = toSet(pathB);
+      if (sa.size === 0 || sb.size === 0) return 0;
+      let inter = 0;
+      for (const line of sa) {
+        if (sb.has(line)) inter += 1;
+      }
+      const union = sa.size + sb.size - inter;
+      return union > 0 ? Math.round((inter / union) * 1000) / 1000 : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** 审计当前活跃岛屿最新有效实现之间的代码相似度，检测过早基因塌缩 */
+  auditIslandHomogeneity(): {
+    pairs: Array<{ idxA: number; slugA: string; idxB: number; slugB: string; similarity: number }>;
+    collapsedPairs: Array<{ idxA: number; slugA: string; idxB: number; slugB: string; similarity: number }>;
+  } {
+    const latest: Array<{ idx: number; slug: string; codePath: string }> = [];
+    for (const s of this.specs) {
+      const hist = this.islandHistory(s.idx).filter((h) => h.valid && fs.existsSync(h.codePath));
+      const pick = hist.length > 0 ? hist[hist.length - 1] : null;
+      if (pick) latest.push({ idx: s.idx, slug: s.slug, codePath: pick.codePath });
+    }
+    const pairs: Array<{ idxA: number; slugA: string; idxB: number; slugB: string; similarity: number }> = [];
+    for (let i = 0; i < latest.length; i++) {
+      for (let j = i + 1; j < latest.length; j++) {
+        const sim = this.computeCodeSimilarity(latest[i].codePath, latest[j].codePath);
+        pairs.push({
+          idxA: latest[i].idx,
+          slugA: latest[i].slug,
+          idxB: latest[j].idx,
+          slugB: latest[j].slug,
+          similarity: sim,
+        });
+      }
+    }
+    pairs.sort((a, b) => b.similarity - a.similarity);
+    return { pairs, collapsedPairs: pairs.filter((p) => p.similarity >= 0.6) };
   }
 
   /** 客观评估第 `gen` 代是否取得了统计显著的主目标推进或实质性帕累托前沿扩展。 */
@@ -296,8 +420,12 @@ export class IslandDB {
       const candL = cand.codeLines || 999999;
       const oldS = oldInd.metrics.seed_spread ?? 999999;
       const candS = cand.metrics.seed_spread ?? 999999;
+      const oldM = oldInd.metrics.moves_per_sec ?? 0;
+      const candM = cand.metrics.moves_per_sec ?? 0;
       const lineMargin = Math.max(100, oldL * 0.1);
-      return oldP <= candP + eps && oldL <= candL + lineMargin && oldS <= candS + 0.99;
+      // 若新候选吞吐较旧前沿显著提速（>=1.35x），不被旧前沿近似支配
+      const mpsDom = oldM * 1.35 >= candM;
+      return oldP <= candP + eps && oldL <= candL + lineMargin && oldS <= candS + 0.99 && mpsDom;
     };
 
     const newParetoIds = frontAfter
@@ -321,34 +449,32 @@ export class IslandDB {
     };
   }
 
-  /** 为第 `nextGen` 代选择岛 `islandIdx` 的主父代与异岛迁入源（避免过早趋同与单点广播）。 */
+  /** 为第 `nextGen` 代选择岛 `islandIdx` 的主父代与异岛迁入源（严防基因塌缩：换血从干净基线重启，瘦身只瘦本岛血统）。 */
   selectParentAndMigrant(
     islandIdx: number,
     nextGen: number,
   ): { parent: Individual | null; migrant: Individual | null; reason: string } {
     const spec = this.specs.find((s) => s.idx === islandIdx);
-    // 若该岛是本代刚新建/换血的岛，从干净基线或精简帕累托精英出发，避免背负旧岛巨石包袱
+    const validBase = this.baseline()?.valid ? this.baseline() : null;
+
+    // 换血重启（refresh）：必须从干净轻量的基线（仅作 CLI/IO 参考）重新出发，绝不把异岛冠军塞作父代导致克隆塌缩！
     if (spec && (spec.bornAtGen ?? 0) >= nextGen - 1 && spec.mode === "refresh") {
-      const compactElite = this.paretoFrontier().sort((a, b) => a.codeLines - b.codeLines)[0];
-      const base = this.baseline();
-      const startParent =
-        compactElite && compactElite.codeLines <= this.config.codeLineSoftLimit
-          ? compactElite
-          : (base ?? this.globalBest());
-      return { parent: startParent, migrant: null, reason: "fresh_paradigm_refresh" };
+      return { parent: validBase, migrant: null, reason: "fresh_paradigm_refresh" };
     }
 
     const minGen = spec?.bornAtGen && spec.bornAtGen > 0 ? spec.bornAtGen + 1 : undefined;
-    const parent = this.islandBest(islandIdx, minGen) ?? this.globalBest() ?? this.baseline();
+    // 优先沿袭本岛自身血统（即便本代刚重置无有效史也优先退回干净基线，而非用全局冠军覆写异构岛屿）
+    const ownBest = this.islandBest(islandIdx, minGen) ?? this.islandBest(islandIdx);
+    const parent = ownBest ?? validBase ?? this.globalBest();
     const n = this.specs.length;
     if (nextGen <= 1 || n < 2) {
       return { parent, migrant: null, reason: "initial_divergence" };
     }
 
-    // 精简消融任务不引入新迁入代码，专心减法瘦身
+    // 精简消融（simplify）：只瘦身本岛自身血统，绝不把其他岛的全局冠军塞进来覆盖掉本岛范式！
     if (spec?.mode === "simplify") {
       return {
-        parent: this.globalBest() ?? parent,
+        parent,
         migrant: null,
         reason: "dedicated_simplification_ablation",
       };
@@ -497,8 +623,36 @@ export class IslandDB {
       const vals = Object.values(seedScores);
       metrics.seed_spread = Math.max(...vals) - Math.min(...vals);
     }
+    if (metrics.moves_per_sec && metrics.moves_per_sec > 0) {
+      metrics.ns_per_move = Math.round(1e9 / metrics.moves_per_sec);
+      const refMps = this.referenceMovesPerSec();
+      metrics.throughput_ratio = refMps > 0 ? Math.round((metrics.moves_per_sec / refMps) * 100) / 100 : 1.0;
+    }
+
+    // 记录官方同步热启动评测指标与结构位移（solution 模式下由 verifier 并行产出）
+    if (typeof report.warm_base_objective === "number" && Number.isFinite(report.warm_base_objective)) {
+      ind.warmBaseObjective = report.warm_base_objective;
+    }
+    if (typeof report.warm_start_objective === "number" && Number.isFinite(report.warm_start_objective)) {
+      ind.warmObjective = report.warm_start_objective;
+      metrics.warm_objective = report.warm_start_objective;
+    }
+    if (typeof report.warm_delta === "number" && Number.isFinite(report.warm_delta)) {
+      ind.warmDelta = report.warm_delta;
+      metrics.warm_delta = report.warm_delta;
+    }
+    if (typeof report.warm_distance === "number" && Number.isFinite(report.warm_distance)) {
+      ind.warmDistance = report.warm_distance;
+      metrics.warm_distance = report.warm_distance;
+    }
+    if (typeof report.telemetry_warning === "string" && report.telemetry_warning.trim()) {
+      ind.telemetryWarning = report.telemetry_warning.trim();
+    } else {
+      ind.telemetryWarning = undefined;
+    }
 
     ind.valid = true;
+    ind.error = "";
     ind.metrics = metrics;
     ind.seedScores = seedScores;
     ind.primaryMetric = metrics[primaryName];
@@ -514,7 +668,10 @@ export class IslandDB {
     if (fs.existsSync(champ.codePath)) {
       fs.copyFileSync(champ.codePath, path.join(champDir, `best_${this.problem.candidateFilename}`));
     }
-    if (champ.artifactPath && fs.existsSync(champ.artifactPath)) {
+    // 在 solution 模式下，champion 解文件由 SolutionPool 独占维护，绝不用较弱的单次算法评测产物覆盖全局最优解
+    const poolState = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
+    const poolHasBest = Boolean(this.config.goal === "solution" && poolState?.bestSolutionId);
+    if (!poolHasBest && champ.artifactPath && fs.existsSync(champ.artifactPath)) {
       const artName = this.problem.verifier.artifactFilename ?? path.basename(champ.artifactPath);
       fs.copyFileSync(champ.artifactPath, path.join(champDir, artName));
     }
@@ -602,11 +759,25 @@ export class IslandDB {
     const obj = this.problem.objective;
     const primaryDisp = obj.displayMetrics.find((d) => d.metric === obj.metric);
     const parts = [`${obj.metric}=${formatMetricValue(ind.primaryMetric, primaryDisp?.fmt ?? ".2f")}`];
+    if (typeof ind.warmObjective === "number" && Number.isFinite(ind.warmObjective)) {
+      const d = ind.warmDelta;
+      const dStr = typeof d === "number" && Number.isFinite(d) ? `${d >= 0 ? "+" : ""}${d}` : "";
+      const distStr =
+        typeof ind.warmDistance === "number" && Number.isFinite(ind.warmDistance)
+          ? `,位移=${(ind.warmDistance * 100).toFixed(1)}%`
+          : "";
+      const inner = [dStr, distStr.replace(/^,/, "")].filter(Boolean).join(",");
+      parts.push(`热启动=${ind.warmObjective}${inner ? `(${inner})` : ""}`);
+    }
     for (const dm of obj.displayMetrics) {
       if (dm.metric === obj.metric) continue;
       if (ind.metrics[dm.metric] !== undefined) {
         parts.push(`${dm.label}=${formatMetricValue(ind.metrics[dm.metric], dm.fmt)}`);
       }
+    }
+    const ratio = ind.metrics.throughput_ratio ?? this.computeThroughputRatio(ind);
+    if (ratio > 0) {
+      parts.push(`效率=${ratio.toFixed(2)}x`);
     }
     parts.push(`行数=${ind.codeLines}`);
     return parts.join(", ");
@@ -619,19 +790,88 @@ export class IslandDB {
       disp.unshift({ metric: obj.metric, label: obj.metric, fmt: ".2f" });
     }
 
+    const goalLabel =
+      this.config.goal === "solution"
+        ? `\`solution\`（限定总预算 ${this.config.cores} 核 × ${this.config.wallBudgetSecs ? formatDurationSecs(this.config.wallBudgetSecs) : "-"} 从零寻找极致最优解）`
+        : `\`algorithm\`（冷启动单核算法公平演化）`;
+
     const lines: string[] = [
-      `# ${this.problem.title} — Meta-Evolve 自适应多岛演化报告`,
+      `# ${this.problem.title} — Meta-Evolve ${this.config.goal === "solution" ? "多核极限求解与共演化报告" : "自适应多岛算法演化报告"}`,
       "",
       `- **问题**: \`${this.problem.name}\`（${obj.direction} \`${obj.metric}\`）`,
+      `- **运行目标**: ${goalLabel}`,
       `- **运行目录**: \`${this.runDir}\``,
       `- **更新时间**: ${nowTimestamp()}`,
       `- **演化模式**: \`${this.config.mode}\` | 已完成代数：${this.completedGenerations} / 上限 ${this.config.maxGenerations} | 范式换血次数：${this.refreshCount}`,
-      `- **停止状态**: ${this.stoppedEarly ? `自适应收敛停止（${this.stopReason}）` : this.synthesisCompleted ? "已完成全部阶段与最终融合" : "进行中"}`,
+      `- **停止状态**: ${this.stoppedEarly ? `提前停止（${this.stopReason}）` : this.runCompleted ? `已完成（${this.stopReason || "已完成全部预算与收尾"}）` : this.synthesisCompleted ? "已完成全部阶段与收尾" : "进行中"}`,
       `- **Agent 后端**: \`${this.config.agentsSummary || this.config.defaultAgent}\`（Meta: \`${this.config.metaAgent}\`）`,
-      `- **官方验证预算**: budget=\`${this.config.evalFullBudget}s\`, seeds=\`${this.config.evalSeeds}\`, 行数软/硬上限=\`${this.config.codeLineSoftLimit}/${this.config.codeLineHardLimit}\``,
-      `- **自演化资产**: 洞察笔记 \`knowledge/insights.md\` | 自建诊断 \`tools/diagnose.ts\` | 共享内核 \`shared/\` | 动态岛屿 \`islands.json\``,
+      `- **算法评测基准**: budget=\`${this.config.evalFullBudget}s\`, seeds=\`${this.config.evalSeeds}\`, 行数软/硬上限=\`${this.config.codeLineSoftLimit}/${this.config.codeLineHardLimit}\``,
+      `- **自演化资产**: 洞察笔记 \`knowledge/insights.md\` | 自建诊断 \`tools/diagnose.ts\` | 共享内核 \`shared/\` | 动态岛屿 \`islands.json\`${this.config.goal === "solution" ? " | 精英解池 `solutions/pool.json`" : ""}`,
       "",
     ];
+
+    // 若存在精英解池（solution 模式），优先高亮展示全局极致最优解战果
+    const poolState = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
+    const foundryStats =
+      this.foundrySummary ??
+      readJsonIfExists<FoundrySummary>(path.join(this.runDir, "foundry", "foundry_stats.json"));
+    if (poolState && poolState.bestObjective !== null && poolState.solutions.length > 0) {
+      const bestSol = poolState.solutions[0];
+      const artName = this.problem.verifier.artifactFilename ?? "best_solution.txt";
+      lines.push(
+        "## 全局极致最优解战果（官方评分器独立验算）",
+        "",
+        `- **全局最优目标值**: **\`${bestSol.objective}\`**（解 ID: \`${bestSol.id}\`）`,
+        `- **发现时刻**: 墙钟 \`${formatDurationSecs(bestSol.elapsedWallSecs)}\`（${bestSol.foundAt}）`,
+        `- **产出算法**: \`${bestSol.sourceAlgorithmId}\`（${bestSol.sourceAlgorithmName}，方式=\`${bestSol.sourceMode}\`${bestSol.parentSolutionId ? `，热启动父解=\`${bestSol.parentSolutionId}\`` : ""}，seed=${bestSol.seed}）`,
+        `- **冠军解文件**: \`${path.join(this.runDir, "champion", artName)}\``,
+        `- **解池规模与吞吐**: 在池 ${poolState.solutions.length}/${poolState.poolSize} 个不同盆地解 | 累计官方验算 ${poolState.totalEvaluated} 次、入池 ${poolState.totalAdmitted} 次`,
+        "",
+      );
+      if (Object.keys(bestSol.metrics).length > 0) {
+        const mPairs = Object.entries(bestSol.metrics)
+          .map(([k, v]) => `\`${k}=${v}\``)
+          .join(" | ");
+        lines.push(`- **最优解附加指标**: ${mPairs}`, "");
+      }
+      if (poolState.improvements.length > 0) {
+        lines.push(
+          "### 最优解墙钟收敛轨迹",
+          "",
+          "| 墙钟时刻 | 新最优目标 | 来源算法 | 方式 | 解 ID |",
+          "| ---: | ---: | --- | --- | --- |",
+        );
+        for (const ev of poolState.improvements) {
+          lines.push(
+            `| ${formatDurationSecs(ev.elapsedWallSecs)} | **${ev.objective}** | \`${ev.algorithmId}\`（${ev.algorithmName}） | \`${ev.mode}\` | \`${ev.solutionId}\` |`,
+          );
+        }
+        lines.push("");
+      }
+    }
+
+    if (foundryStats && foundryStats.algorithms.length > 0) {
+      lines.push(
+        "## 多核求解工厂（SolutionFoundry）算法贡献榜",
+        "",
+        `- 累计求解任务：**${foundryStats.totalWorkersRuns}** 次 | 累计消耗 CPU：**${formatDurationSecs(foundryStats.totalCpuSecs)}** | 墙钟：**${formatDurationSecs(foundryStats.wallElapsedSecs)}**`,
+        "",
+        "| 算法 ID | 名称 | 角色 | 热启/双亲/解池 | 运行(冷/热/长轨) | 入池 | 热改父解 | 破纪录 | 独立最优 | CPU 耗时 |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+      );
+      for (const a of foundryStats.algorithms) {
+        const capFlags = [
+          a.supportsWarmStart ? "I" : "—",
+          a.supportsInitMate ? "M" : "—",
+          a.supportsInitDir ? "D" : "—",
+        ].join("/");
+        const nameLabel = a.pruned ? `${a.name.slice(0, 22)}(休眠)` : a.name.slice(0, 28);
+        lines.push(
+          `| \`${a.id}\` | ${nameLabel} | \`${a.role}\` | ${capFlags} | ${a.runs} (${a.coldRuns}/${a.warmRuns}/${a.longRuns ?? 0}) | ${a.admitted} | ${a.warmImprovements ?? 0} | **${a.bestImprovements}** | ${a.bestObjective ?? "-"} | ${formatDurationSecs(a.totalCpuSecs)} |`,
+        );
+      }
+      lines.push("");
+    }
 
     const baseline = this.baseline();
     const champ = this.globalBest();
@@ -652,8 +892,27 @@ export class IslandDB {
     lines.push("");
 
     // 全局排行榜
-    const hdr = ["排名", "ID", "代", "岛屿", "行数", "算法名称", ...disp.map((d) => d.label)];
-    const sep = ["---:", "---", "---:", "---", "---:", "---", ...disp.map(() => "---:")];
+    const showWarmCol = this.config.goal === "solution";
+    const hdr = [
+      "排名",
+      "ID",
+      "代",
+      "岛屿",
+      "行数",
+      "算法名称",
+      ...(showWarmCol ? ["热启动(Δ)"] : []),
+      ...disp.map((d) => d.label),
+    ];
+    const sep = [
+      "---:",
+      "---",
+      "---:",
+      "---",
+      "---:",
+      "---",
+      ...(showWarmCol ? ["---:"] : []),
+      ...disp.map(() => "---:"),
+    ];
     lines.push("## 全局排行榜（Top 15）", "", `| ${hdr.join(" | ")} |`, `| ${sep.join(" | ")} |`);
     this.validIndividuals()
       .slice(0, 15)
@@ -662,24 +921,32 @@ export class IslandDB {
           const s = formatMetricValue(ind.metrics[d.metric], d.fmt);
           return d.metric === obj.metric ? `**${s}**` : s;
         });
+        const warmCell = showWarmCol
+          ? [
+              typeof ind.warmObjective === "number"
+                ? `${ind.warmObjective}${typeof ind.warmDelta === "number" ? ` (${ind.warmDelta >= 0 ? "+" : ""}${ind.warmDelta})` : ""}`
+                : "-",
+            ]
+          : [];
         lines.push(
-          `| ${idx + 1} | \`${ind.id}\` | ${ind.generation} | \`${ind.islandSlug}\` | ${ind.codeLines} | ${(ind.algorithmName || "-").slice(0, 36)} | ${mvals.join(" | ")} |`,
+          `| ${idx + 1} | \`${ind.id}\` | ${ind.generation} | \`${ind.islandSlug}\` | ${ind.codeLines} | ${(ind.algorithmName || "-").slice(0, 36)} | ${[...warmCell, ...mvals].join(" | ")} |`,
         );
       });
     lines.push("");
 
-    // 帕累托前沿
+    // 4 维帕累托前沿
     const front = this.paretoFrontier();
     if (front.length > 0) {
       lines.push(
-        "## 帕累托前沿（主目标 × 代码行数 × 跨种子极差）",
+        "## 4 维帕累托前沿（主目标 × 代码行数 × 跨种子极差 × 评估吞吐）",
         "",
-        `| ID | 代 | 岛屿 | ${obj.metric} | 行数 | 极差 | 算法名称 |`,
-        "| --- | ---: | --- | ---: | ---: | ---: | --- |",
+        `| ID | 代 | 岛屿 | ${obj.metric} | 行数 | 极差 | 吞吐(步/秒) | 效率倍速 | 算法名称 |`,
+        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
       );
       for (const f of front) {
+        const ratio = f.metrics.throughput_ratio ?? this.computeThroughputRatio(f);
         lines.push(
-          `| \`${f.id}\` | ${f.generation} | \`${f.islandSlug}\` | ${formatMetricValue(f.primaryMetric, ".2f")} | ${f.codeLines} | ${formatMetricValue(f.metrics.seed_spread, "d")} | ${f.algorithmName} |`,
+          `| \`${f.id}\` | ${f.generation} | \`${f.islandSlug}\` | ${formatMetricValue(f.primaryMetric, ".2f")} | ${f.codeLines} | ${formatMetricValue(f.metrics.seed_spread, "d")} | ${formatMetricValue(f.metrics.moves_per_sec, ",.0f")} | ${ratio > 0 ? `${ratio.toFixed(2)}x` : "-"} | ${f.algorithmName} |`,
         );
       }
       lines.push("");

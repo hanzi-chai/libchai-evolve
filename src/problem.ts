@@ -18,7 +18,7 @@ import type {
 } from "./types.ts";
 import { PROBLEMS_DIR, ROOT_DIR, renderTemplate } from "./utils.ts";
 
-/** 方案无关的默认 MAP-Elites 行为轴（代码紧凑度 × 跨种子稳定性） */
+/** 方案无关的默认 MAP-Elites 行为轴（代码紧凑度 × 相对基线吞吐效率，激励高效紧凑而非臃肿堆砌） */
 export const DEFAULT_MAP_ELITES_AXES: MapElitesAxis[] = [
   {
     metric: "code_lines",
@@ -27,10 +27,10 @@ export const DEFAULT_MAP_ELITES_AXES: MapElitesAxis[] = [
     bucketNames: ["c0_compact(<900)", "c1_clean(900-1600)", "c2_medium(1600-2400)", "c3_heavy(>2400)"],
   },
   {
-    metric: "seed_spread",
-    label: "跨种子稳定性",
-    thresholds: [2.5, 5.5],
-    bucketNames: ["v0_stable(<=2)", "v1_moderate(3-5)", "v2_noisy(>=6)"],
+    metric: "throughput_ratio",
+    label: "相对基线效率",
+    thresholds: [0.5, 1.5, 4.0],
+    bucketNames: ["e0_heavy(<0.5x)", "e1_normal(0.5-1.5x)", "e2_fast(1.5-4x)", "e3_turbo(>=4x)"],
   },
 ];
 
@@ -70,6 +70,7 @@ export function checkCandidatePolicy(
   problem: ProblemConfig,
   candidatePath: string,
   frameworkHardLineLimit?: number,
+  opts?: { allowMultithread?: boolean },
 ): string | null {
   if (!fs.existsSync(candidatePath)) {
     return `找不到候选文件：${candidatePath}`;
@@ -88,19 +89,25 @@ export function checkCandidatePolicy(
     }
   }
   if (problem.policy.forbiddenPatterns.length > 0) {
-    const prefix = problem.policy.commentPrefix;
-    const stripped = prefix
-      ? text
-          .split("\n")
-          .map((line) => {
-            const idx = line.indexOf(prefix);
-            return idx === -1 ? line : line.slice(0, idx);
-          })
-          .join("\n")
-      : text;
-    for (const pat of problem.policy.forbiddenPatterns) {
-      if (stripped.includes(pat)) {
-        return `候选代码违反合规约束（包含禁止模式：${JSON.stringify(pat)}）`;
+    const threadPatterns = new Set(["std::thread", "thread::spawn", "thread::scope"]);
+    const activePatterns = opts?.allowMultithread
+      ? problem.policy.forbiddenPatterns.filter((p) => !threadPatterns.has(p))
+      : problem.policy.forbiddenPatterns;
+    if (activePatterns.length > 0) {
+      const prefix = problem.policy.commentPrefix;
+      const stripped = prefix
+        ? text
+            .split("\n")
+            .map((line) => {
+              const idx = line.indexOf(prefix);
+              return idx === -1 ? line : line.slice(0, idx);
+            })
+            .join("\n")
+        : text;
+      for (const pat of activePatterns) {
+        if (stripped.includes(pat)) {
+          return `候选代码违反合规约束（包含禁止模式：${JSON.stringify(pat)}）`;
+        }
       }
     }
   }
@@ -149,11 +156,13 @@ export function renderSelfTestCommand(
   candidatePath: string,
   selfTestBudget: number,
   seedsOverride?: string,
+  initSolutionPath?: string,
 ): string {
   const seeds = seedsOverride ?? problem.verifier.stage1Seeds;
   if (!problem.verifier.selfTestCommand) {
     const cliEntry = path.join(ROOT_DIR, "src", "cli.ts");
-    return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1`;
+    const initPart = initSolutionPath ? ` --init ${initSolutionPath}` : "";
+    return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1${initPart}`;
   }
   const vars: Record<string, string> = {
     problem_dir: problem.problemDir,

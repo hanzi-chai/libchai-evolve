@@ -1,7 +1,8 @@
-/** libchai-evolve v3 核心类型定义（问题定义与求解手段解耦 + 元演化 + 自适应代数） */
+/** libchai-evolve v3 核心类型定义（问题定义与求解手段解耦 + 双目标元演化 + 多核解池协同） */
 
 export type Direction = "minimize" | "maximize";
 export type EvolutionMode = "fixed" | "adaptive";
+export type EvolutionGoal = "algorithm" | "solution";
 
 export type ImeVariableKind =
   | "element_key_mapping"
@@ -152,7 +153,7 @@ export interface VerifierConfig {
   extraVars: Record<string, string>;
 }
 
-export type IslandMode = "explore" | "deepen" | "simplify" | "refresh";
+export type IslandMode = "explore" | "deepen" | "simplify" | "refresh" | "refine" | "breaker";
 
 export interface IslandSpec {
   idx: number;
@@ -209,9 +210,103 @@ export interface EvalReport {
   metrics?: Record<string, number>;
   /** 可选按随机种子拆分的主指标值，用于配对统计显著性检验 */
   seed_scores?: Record<string, number>;
+  /** 可选热启动评测起点目标值（solution 模式下从当前全局最优出发） */
+  warm_base_objective?: number;
+  /** 可选热启动评测主指标值（仅当提供 --init 初始解或附加热启动评测时产生） */
+  warm_start_objective?: number;
+  /** 可选热启动相对起点的增量（warm_start_objective - warm_base_objective，minimize 下负值代表直接突破） */
+  warm_delta?: number;
+  /** 可选热启动产出解与起点解之间的归一化结构位移（0=原地未动，>0 表示发生了结构重排/等值漂移） */
+  warm_distance?: number;
+  /** 可选是否通过热启动兼容性检验 */
+  warm_supported?: boolean;
+  /** 可选遥测口径异常告警（如 moves/iter 比值异常） */
+  telemetry_warning?: string;
+  /** 可选本次验证所有有效种子产出的解文件清单（供解池吸收，避免算力浪费） */
+  collected_artifacts?: Array<{
+    seed: number;
+    objective: number;
+    path: string;
+    warmStart?: boolean;
+    metrics?: Record<string, number>;
+  }>;
   runs?: Array<Record<string, unknown>>;
   summary?: string;
   [key: string]: unknown;
+}
+
+/** 经官方评分器独立验算入池的精英解记录 */
+export interface SolutionRecord {
+  id: string;
+  objective: number;
+  metrics: Record<string, number>;
+  filePath: string;
+  hash: string;
+  sourceAlgorithmId: string;
+  sourceAlgorithmName: string;
+  sourceMode: "cold" | "warm" | "eval";
+  parentSolutionId?: string;
+  seed: number;
+  elapsedWallSecs: number;
+  foundAt: string;
+}
+
+/** 全局最优解刷新事件（用于绘制墙钟时间收敛轨迹） */
+export interface SolutionImprovementEvent {
+  elapsedWallSecs: number;
+  objective: number;
+  solutionId: string;
+  algorithmId: string;
+  algorithmName: string;
+  mode: "cold" | "warm" | "eval";
+  timestamp: string;
+}
+
+/** 持久化多样化精英解池快照 */
+export interface SolutionPoolState {
+  schemaVersion: number;
+  problemName: string;
+  direction: Direction;
+  poolSize: number;
+  totalEvaluated: number;
+  totalAdmitted: number;
+  bestSolutionId: string | null;
+  bestObjective: number | null;
+  lastImprovedWallSecs: number;
+  solutions: SolutionRecord[];
+  improvements: SolutionImprovementEvent[];
+}
+
+/** 多核求解工厂中单个算法的运行统计 */
+export interface FoundryAlgorithmStat {
+  id: string;
+  name: string;
+  role: "explore" | "refine" | "breaker" | "general";
+  supportsWarmStart: boolean;
+  supportsInitMate?: boolean;
+  supportsInitDir?: boolean;
+  runs: number;
+  coldRuns: number;
+  warmRuns: number;
+  longRuns?: number;
+  /** 热启动实际严格改进父解的次数（不包含原样透传 --init 的零收益运行） */
+  warmImprovements?: number;
+  /** 是否已因长期零入池/零热启改进而被降权休眠 */
+  pruned?: boolean;
+  admitted: number;
+  bestImprovements: number;
+  bestObjective: number | null;
+  totalCpuSecs: number;
+}
+
+/** 多核求解工厂运行汇总 */
+export interface FoundrySummary {
+  totalWorkersRuns: number;
+  totalCpuSecs: number;
+  wallElapsedSecs: number;
+  bestObjective: number | null;
+  bestSolutionPath: string | null;
+  algorithms: FoundryAlgorithmStat[];
 }
 
 export interface Individual {
@@ -232,6 +327,14 @@ export interface Individual {
   keyMechanisms: string[];
   agentNotes: string;
   primaryMetric: number | null;
+  /** 可选官方热启动评测指标（solution 模式下以当前全局最优为起点同步评估） */
+  warmBaseObjective?: number | null;
+  warmObjective?: number | null;
+  warmDelta?: number | null;
+  /** 热启动产出解相对起点解的结构位移（0=原地冻结，>0=发生实际重排/等值漂移） */
+  warmDistance?: number | null;
+  /** 遥测口径异常告警（如 moves/iter 异常） */
+  telemetryWarning?: string;
   metrics: Record<string, number>;
   seedScores: Record<string, number>;
   codeLines: number;
@@ -276,6 +379,18 @@ export interface GenerationAudit {
 export interface RunSettings {
   runName: string;
   problem: string;
+  /** 演化终极目标：algorithm（冷启动算法探索，默认）或 solution（总预算内从零寻找极致最优解） */
+  goal: EvolutionGoal;
+  /** 总墙钟时间预算（秒，仅 solution 模式必填，algorithm 模式可选） */
+  wallBudgetSecs?: number;
+  /** 总可用 CPU 核数预算（默认 4；solution 模式下用于驱动多核解池求解工厂） */
+  cores: number;
+  /** solution 模式下最后全核纯冲刺期占总墙钟预算的比例（默认 0.2） */
+  sprintRatio: number;
+  /** 多样化精英解池容量（默认 24） */
+  poolSize: number;
+  /** 是否在 solution 模式下放宽候选算法多线程限制（默认 false，推荐进程级多核协作） */
+  allowMultithread: boolean;
   baselineOverride?: string;
   zeroBaseline: boolean;
   mode: EvolutionMode;
@@ -323,6 +438,11 @@ export interface PersistedState {
   stoppedEarly: boolean;
   stopReason: string;
   synthesisCompleted: boolean;
+  /** 本次运行是否已正常结束（含 solution 模式跑满墙钟预算完成冲刺收尾） */
+  runCompleted?: boolean;
+  startedAtMs?: number;
+  deadlineAtMs?: number;
+  foundrySummary?: FoundrySummary;
   audits: GenerationAudit[];
   individuals: Record<string, Individual>;
 }
@@ -368,8 +488,27 @@ export interface AgentPresetConfig {
   stdinPrompt?: boolean;
   inlineJsonInstructions?: boolean;
   timeoutSecs?: number;
+  /** 可选阶段超时倍率（如慢思考重推理模型可设为 1.2~1.5，快模型可设为 0.8，默认 1.0） */
+  timeoutScale?: number;
   extraArgs?: string[];
   env?: Record<string, string>;
+}
+
+/** 根据总墙钟预算动态推导的各阶段时长与冲刺排期（带上下界封顶，适配 1 小时到 1 周） */
+export interface StageSchedule {
+  wallBudgetSecs: number;
+  sprintReserveSecs: number;
+  scoutTimeoutSecs: number;
+  bootstrapTimeoutSecs: number;
+  islandTimeoutSecs: number;
+  metaTimeoutSecs: number;
+  synthesisTimeoutSecs: number;
+  evalFullBudgetSecs: number;
+  foundryBgWorkSecs: number;
+  foundryBgLongWorkSecs: number;
+  foundrySprintWorkSecs: number;
+  foundrySprintLongWorkSecs: number;
+  maxGenerations: number;
 }
 
 export interface AgentsFileConfig {

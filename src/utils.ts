@@ -1,7 +1,9 @@
-/** Shared async, subprocess, formatting, and JSON parsing utilities (zero external deps). */
+/** 通用异步、子进程、时长解析、哈希、格式化与 JSON 提取工具（零外部依赖） */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const ROOT_DIR = path.resolve(import.meta.dir, "..");
@@ -56,11 +58,65 @@ export function formatMetricValue(val: number | null | undefined, fmt = ".2f"): 
   return String(val);
 }
 
+export function sha256Hex(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf-8").digest("hex");
+}
+
+/** 解析人类可读时长或纯秒数字符串（如 "3600"、"60s"、"30m"、"1h"、"1.5h"、"1d"） */
+export function parseDurationSecs(raw: string | number): number {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) throw new Error(`非法时长：${raw}`);
+    return raw;
+  }
+  const s = raw.trim().toLowerCase();
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$/);
+  if (!m) {
+    throw new Error(`无法解析时长 '${raw}'，支持格式如 3600、90s、30m、1h、1.5h、1d`);
+  }
+  const val = Number(m[1]);
+  const unit = m[2] ?? "s";
+  const mult = unit.startsWith("d") ? 86400 : unit.startsWith("h") ? 3600 : unit.startsWith("m") ? 60 : 1;
+  const secs = val * mult;
+  if (!Number.isFinite(secs) || secs <= 0) throw new Error(`非法时长：${raw}`);
+  return secs;
+}
+
+/** 将秒数格式化为简洁人类可读时长（如 "58m12s"、"1h05m"） */
+export function formatDurationSecs(secs: number): string {
+  const s = Math.max(0, Math.round(secs));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m${String(rem).padStart(2, "0")}s`;
+  if (m > 0) return `${m}m${String(rem).padStart(2, "0")}s`;
+  return `${rem}s`;
+}
+
 export function whichBinary(name: string): string | null {
   if ((name.includes(path.sep) || name.includes("/")) && fs.existsSync(name)) {
     return path.resolve(name);
   }
-  return Bun.which(name);
+  const found = Bun.which(name);
+  if (found) return found;
+
+  if (process.platform === "win32") {
+    const localApp = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+    const roamingApp = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
+    const extraDirs = [
+      path.join(localApp, "Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin"),
+      path.join(roamingApp, "npm"),
+      path.join(os.homedir(), ".cargo", "bin"),
+      path.join(os.homedir(), ".bun", "bin"),
+    ];
+    const exts = /\.(exe|cmd|bat)$/i.test(name) ? [""] : [".exe", ".cmd", ".bat", ""];
+    for (const dir of extraDirs) {
+      for (const ext of exts) {
+        const cand = path.join(dir, `${name}${ext}`);
+        if (fs.existsSync(cand)) return path.resolve(cand);
+      }
+    }
+  }
+  return null;
 }
 
 export function expandEnvMap(extra?: Record<string, string>): NodeJS.ProcessEnv {
@@ -117,6 +173,24 @@ export interface SubprocessResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  aborted?: boolean;
+}
+
+/** 强制终止子进程及其进程树（Windows 下避免 cmd.exe / Electron 子进程残留孤儿） */
+function killProcessTree(pid: number | undefined, fallbackKill: () => void): void {
+  if (pid && process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 });
+      return;
+    } catch {
+      // 回退到常规信号终止
+    }
+  }
+  try {
+    fallbackKill();
+  } catch {
+    // 忽略已退出进程
+  }
 }
 
 export async function runSubprocess(options: {
@@ -125,34 +199,53 @@ export async function runSubprocess(options: {
   stdinText?: string;
   env?: NodeJS.ProcessEnv;
   timeoutSecs?: number;
+  signal?: AbortSignal;
   stdoutLogPath?: string;
   stderrLogPath?: string;
 }): Promise<SubprocessResult> {
+  if (options.signal?.aborted) {
+    return { code: 130, stdout: "", stderr: "任务已取消（AbortSignal）", timedOut: false, aborted: true };
+  }
   const [exe, ...args] = options.cmd;
+  const needsWindowsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(exe);
+
   return await new Promise<SubprocessResult>((resolve) => {
     const child = spawn(exe, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
+      shell: needsWindowsShell,
       stdio: [options.stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+
+    const doKill = () => killProcessTree(child.pid, () => child.kill("SIGKILL"));
 
     const timer =
       options.timeoutSecs && options.timeoutSecs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill("SIGKILL");
+            doKill();
           }, options.timeoutSecs * 1000)
         : null;
+
+    const onAbort = () => {
+      aborted = true;
+      doKill();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout?.on("data", (d: Buffer) => outChunks.push(d));
     child.stderr?.on("data", (d: Buffer) => errChunks.push(d));
 
     if (options.stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // 子进程提前关闭时忽略 EPIPE
+      });
       child.stdin.write(options.stdinText, "utf-8");
       child.stdin.end();
     }
@@ -161,6 +254,7 @@ export async function runSubprocess(options: {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
       const stdout = Buffer.concat(outChunks).toString("utf-8");
       const stderr = Buffer.concat(errChunks).toString("utf-8");
       if (options.stdoutLogPath) {
@@ -171,7 +265,7 @@ export async function runSubprocess(options: {
         ensureDir(path.dirname(options.stderrLogPath));
         fs.writeFileSync(options.stderrLogPath, stderr, "utf-8");
       }
-      resolve({ code, stdout, stderr, timedOut });
+      resolve({ code, stdout, stderr, timedOut, aborted });
     };
 
     child.on("error", (err) => {

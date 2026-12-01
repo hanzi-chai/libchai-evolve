@@ -17,6 +17,7 @@ import {
   runCustomDiagnoseTool,
   runOfficialVerifier,
 } from "./evaluator.ts";
+import { checkCandidatePolicy } from "./problem.ts";
 import {
   AGENT_OUTPUT_SCHEMA,
   buildBootstrapPrompt,
@@ -26,20 +27,30 @@ import {
   buildSynthesisPrompt,
   META_DIRECTOR_SCHEMA,
   SCOUT_OUTPUT_SCHEMA,
+  type SolutionLiveContext,
 } from "./prompts.ts";
+import { type FoundryAlgoRole, SolutionFoundry } from "./solution-foundry.ts";
+import { SolutionPool } from "./solution-pool.ts";
+import { formatCheckTimeCommand, installCheckTimeTool, writeTaskClock } from "./task-clock.ts";
 import type {
+  AgentOutput,
   AgentTask,
+  EvolutionGoal,
   EvolutionMode,
+  FoundrySummary,
   GenerationAudit,
   Individual,
   IslandSpec,
   MetaDecisionKind,
   ProblemConfig,
   RunSettings,
+  SolutionPoolState,
+  StageSchedule,
   SynthesisSpec,
 } from "./types.ts";
 import {
   ensureDir,
+  formatDurationSecs,
   nowTimestamp,
   RESULTS_DIR,
   ROOT_DIR,
@@ -48,9 +59,16 @@ import {
   Semaphore,
   writeJsonAtomic,
 } from "./utils.ts";
+import { scoreSolutionFile } from "./verifier.ts";
 
 export interface RunOptions {
   problem: ProblemConfig;
+  goal?: EvolutionGoal;
+  wallBudgetSecs?: number;
+  cores?: number;
+  sprintRatio?: number;
+  poolSize?: number;
+  allowMultithread?: boolean;
   runName?: string;
   resumeDir?: string;
   baselineOverride?: string;
@@ -199,6 +217,89 @@ function buildFallbackIslands(count: number): IslandSpec[] {
   return out;
 }
 
+function clampInt(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+/**
+ * 根据总墙钟预算推导各阶段动态时长（同时设合理上下界封顶）：
+ * - 1h~2h 流程验证：给足推理模型思考与自测空间；
+ * - 24h~1周长期实战：不该拉长的单阶段（侦察/基线/单代/冲刺）自动封顶，避免浪费总预算。
+ */
+export function computeStageSchedule(
+  wallBudgetSecs: number,
+  sprintRatio = 0.2,
+  timeoutScale = 1.0,
+): StageSchedule {
+  const w = Math.max(300, wallBudgetSecs);
+  const scale = Math.max(0.5, Math.min(2.5, timeoutScale));
+  const minSprint = Math.min(180, Math.round(w * 0.2));
+  const sprintReserveSecs = clampInt(w * sprintRatio, minSprint, 14400); // 冲刺期封顶 4 小时
+  // 有实时倒计时工具（check_time.ts）后，Agent 可主动收尾，阶段上限更紧凑以便在 2h 内跑满 3~5 代，同时对长周期封顶
+  const scoutTimeoutSecs = clampInt(w * 0.095 * scale, 360, 1200); // 2h->~11.4m，封顶 20m
+  const bootstrapTimeoutSecs = clampInt(w * 0.095 * scale, 360, 1200); // 2h->~11.4m，封顶 20m
+  const islandTimeoutSecs = clampInt(w * 0.12 * scale, 480, 1800); // 2h->~14.4m，封顶 30m
+  const metaTimeoutSecs = clampInt(w * 0.07 * scale, 300, 900); // 2h->~8.4m，封顶 15m
+  const synthesisTimeoutSecs = clampInt(w * 0.12 * scale, 480, 1800); // 2h->~14.4m，封顶 30m
+  const evalFullBudgetSecs = w <= 3600 ? 20 : w <= 14400 ? 30 : 60; // 封顶 60s
+  const foundryBgWorkSecs = clampInt(w * 0.0085, 30, 180); // 后台短轨：2h->61s，封顶 3m
+  const foundryBgLongWorkSecs = clampInt(w * 0.042, 120, 900); // 后台长轨：2h->302s(5m)，封顶 15m
+  const foundrySprintWorkSecs = clampInt(w * 0.017, 60, 300); // 冲刺短轨：2h->122s(2m)，封顶 5m
+  const foundrySprintLongWorkSecs = clampInt(w * 0.067, 180, 1800); // 冲刺长轨：2h->482s(8m)，封顶 30m
+  const maxGenerations = clampInt(Math.floor(w / 600), 12, 200); // 1h->12, 2h->12, 1d->144, 1w->200
+  return {
+    wallBudgetSecs: w,
+    sprintReserveSecs,
+    scoutTimeoutSecs,
+    bootstrapTimeoutSecs,
+    islandTimeoutSecs,
+    metaTimeoutSecs,
+    synthesisTimeoutSecs,
+    evalFullBudgetSecs,
+    foundryBgWorkSecs,
+    foundryBgLongWorkSecs,
+    foundrySprintWorkSecs,
+    foundrySprintLongWorkSecs,
+    maxGenerations,
+  };
+}
+
+/**
+ * 计算 `--goal algorithm` 模式下的阶段时间护栏（单位：秒）：
+ * - 未显式指定 `--wall-budget` 时，给出经三家模型实测校准的稳健默认单阶段上限，
+ *   配合 `check_time.ts` 实时倒计时防止探索型模型（如 DSH）在开放阶段无休止漂移；
+ * - 若显式指定 `--wall-budget`，则直接按总墙钟预算动态缩放（sprintRatio=0）。
+ */
+export function computeAlgorithmStageBudgets(
+  timeoutScale = 1.0,
+  wallBudgetSecs?: number,
+): {
+  scoutTimeoutSecs: number;
+  bootstrapTimeoutSecs: number;
+  islandTimeoutSecs: number;
+  metaTimeoutSecs: number;
+  synthesisTimeoutSecs: number;
+} {
+  if (typeof wallBudgetSecs === "number" && wallBudgetSecs > 0) {
+    const s = computeStageSchedule(wallBudgetSecs, 0, timeoutScale);
+    return {
+      scoutTimeoutSecs: s.scoutTimeoutSecs,
+      bootstrapTimeoutSecs: s.bootstrapTimeoutSecs,
+      islandTimeoutSecs: s.islandTimeoutSecs,
+      metaTimeoutSecs: s.metaTimeoutSecs,
+      synthesisTimeoutSecs: s.synthesisTimeoutSecs,
+    };
+  }
+  const scale = Math.max(0.5, Math.min(2.5, timeoutScale));
+  return {
+    scoutTimeoutSecs: clampInt(780 * scale, 360, 1200), // 默认 13m（覆盖三家自然节奏，防无休止漂移）
+    bootstrapTimeoutSecs: clampInt(720 * scale, 360, 1200), // 默认 12m
+    islandTimeoutSecs: clampInt(900 * scale, 480, 1800), // 默认 15m
+    metaTimeoutSecs: clampInt(480 * scale, 300, 900), // 默认 8m
+    synthesisTimeoutSecs: clampInt(900 * scale, 480, 1800), // 默认 15m
+  };
+}
+
 /** 初始化或恢复一次演化运行（轻量、不在此处阻塞跑求解器，具体 Phase 0A/0B 交给 Scout/Bootstrap 步骤） */
 export async function initOrResumeRun(
   opts: RunOptions,
@@ -228,6 +329,7 @@ export async function initOrResumeRun(
     if (opts.metaAgent) db.config.metaAgent = opts.metaAgent;
     if (opts.synthesisAgent) db.config.synthesisAgent = opts.synthesisAgent;
     db.ensureWorkspaceDirs();
+    installCheckTimeTool(runDir);
     db.save();
     log(
       `已恢复运行 ${runDir}（mode=${db.config.mode}, scout=${db.scoutCompleted}, bootstrap=${db.bootstrapCompleted}, completed_gens=${db.completedGenerations}/${db.config.maxGenerations}）`,
@@ -239,10 +341,22 @@ export async function initOrResumeRun(
   const runDir = path.join(problemResultsDir, runName);
   ensureDir(runDir);
 
+  const goal: EvolutionGoal = opts.goal ?? "algorithm";
+  const isSolution = goal === "solution";
+  const cores = Math.max(
+    1,
+    opts.cores ?? opts.maxEvalConcurrency ?? problem.verifier.maxEvalConcurrency ?? 4,
+  );
+  const wallBudgetSecs = opts.wallBudgetSecs ?? (isSolution ? 3600 : undefined);
+  const sprintRatio = Math.min(0.5, Math.max(0.05, opts.sprintRatio ?? 0.2));
+  const poolSize = Math.max(4, opts.poolSize ?? 24);
+  const allowMultithread = Boolean(opts.allowMultithread);
+  const sched = isSolution ? computeStageSchedule(wallBudgetSecs ?? 3600, sprintRatio) : null;
+
   const mode: EvolutionMode = opts.mode ?? (opts.generations !== undefined ? "fixed" : "adaptive");
   const maxGenerations = Math.max(
     1,
-    opts.maxGenerations ?? opts.generations ?? (mode === "adaptive" ? 8 : 3),
+    opts.maxGenerations ?? opts.generations ?? (sched ? sched.maxGenerations : mode === "adaptive" ? 8 : 3),
   );
   const generations = mode === "fixed" ? Math.max(1, opts.generations ?? maxGenerations) : maxGenerations;
   const minGenerations = Math.min(
@@ -266,6 +380,12 @@ export async function initOrResumeRun(
   const settings: RunSettings = {
     runName,
     problem: problem.name,
+    goal,
+    wallBudgetSecs,
+    cores,
+    sprintRatio,
+    poolSize,
+    allowMultithread,
     baselineOverride: opts.baselineOverride,
     zeroBaseline: Boolean(opts.zeroBaseline || (!opts.baselineOverride && !problem.baselineFile)),
     mode,
@@ -275,7 +395,7 @@ export async function initOrResumeRun(
     maxGenerations,
     refreshPatience: Math.max(1, opts.refreshPatience ?? 2),
     stopPatience: Math.max(1, opts.stopPatience ?? 2),
-    maxRefreshes: Math.max(0, opts.maxRefreshes ?? 1),
+    maxRefreshes: Math.max(0, opts.maxRefreshes ?? (isSolution ? 3 : 1)),
     improvementEpsilon: opts.improvementEpsilon ?? 0.25,
     migrationInterval: Math.max(1, opts.migrationInterval ?? 2),
     codeLineSoftLimit: opts.codeLineSoftLimit ?? problem.policy.codeLineSoftLimit ?? 2200,
@@ -285,11 +405,15 @@ export async function initOrResumeRun(
     metaAgent,
     synthesisAgent,
     agentsSummary,
-    agentSelfTestBudget: opts.agentSelfTestBudget ?? problem.verifier.selfTestBudget,
-    evalStage1Budget: opts.evalStage1Budget ?? problem.verifier.stage1Budget,
-    evalFullBudget: opts.evalFullBudget ?? problem.verifier.fullBudget,
-    evalSeeds: opts.evalSeeds ?? problem.verifier.fullSeeds,
-    maxEvalConcurrency: opts.maxEvalConcurrency ?? problem.verifier.maxEvalConcurrency,
+    agentSelfTestBudget: opts.agentSelfTestBudget ?? (isSolution ? 5 : problem.verifier.selfTestBudget),
+    evalStage1Budget: opts.evalStage1Budget ?? (isSolution ? 0 : problem.verifier.stage1Budget),
+    evalFullBudget: opts.evalFullBudget ?? (sched ? sched.evalFullBudgetSecs : problem.verifier.fullBudget),
+    evalSeeds: opts.evalSeeds ?? (isSolution ? "101,202" : problem.verifier.fullSeeds),
+    maxEvalConcurrency:
+      opts.maxEvalConcurrency ??
+      (isSolution
+        ? Math.min(numIslands, Math.max(2, Math.floor(cores / 2)))
+        : problem.verifier.maxEvalConcurrency),
     includeSynthesisPhase: opts.includeSynthesisPhase ?? true,
     numSynthesisVariants: opts.numSynthesisVariants ?? problem.synthesisVariants.length,
     recordToLedger: opts.recordToLedger ?? true,
@@ -298,13 +422,17 @@ export async function initOrResumeRun(
 
   const db = new IslandDB(runDir, problem, settings, presetSpecs);
   db.ensureWorkspaceDirs();
+  installCheckTimeTool(runDir);
   // 若问题未预置岛屿，则必须先跑 Phase 0A Scout 自主侦察并生成岛屿与自建诊断工具
   db.scoutCompleted = presetSpecs.length >= 2;
   db.bootstrapCompleted = false;
   db.save();
 
+  const budgetNote = isSolution
+    ? `goal=solution（${cores}核 × ${formatDurationSecs(wallBudgetSecs ?? 3600)}，冲刺占比=${Math.round(sprintRatio * 100)}%）, eval=${settings.evalFullBudget}s`
+    : `goal=algorithm, budget=${settings.evalFullBudget}s, seeds=${settings.evalSeeds}`;
   log(
-    `启动 Meta-Evolve '${runName}'（问题=${problem.name}，目录=${runDir}）| mode=${mode}（min=${minGenerations}, max=${maxGenerations}）, islands=${numIslands}, zeroBaseline=${settings.zeroBaseline}, budget=${settings.evalFullBudget}s, seeds=${settings.evalSeeds}`,
+    `启动 Meta-Evolve '${runName}'（问题=${problem.name}，目录=${runDir}）| ${budgetNote} | mode=${mode}（min=${minGenerations}, max=${maxGenerations}）, islands=${numIslands}, zeroBaseline=${settings.zeroBaseline}`,
   );
   return db;
 }
@@ -314,6 +442,7 @@ export function planScout(
   db: IslandDB,
   needsInlineJsonFn: (agentName: string) => boolean,
   log: (msg: string) => void = console.log,
+  stageBudgetSecs?: number,
 ): PlannedBatch | null {
   if (db.scoutCompleted && db.specs.length >= 2) return null;
 
@@ -323,16 +452,19 @@ export function planScout(
   const promptPath = path.join(scoutDir, "prompt.md");
   const resultFile = path.join(scoutDir, "scout_result.json");
   const agentName = db.config.metaAgent || db.config.defaultAgent;
+  const taskId = "phase0a_scout";
 
   const prompt = buildScoutPrompt({
     db,
     resultFile,
     inlineJsonRequired: needsInlineJsonFn(agentName),
+    stageBudgetSecs,
+    checkTimeCmd: formatCheckTimeCommand(db.runDir, taskId),
   });
   fs.writeFileSync(promptPath, prompt, "utf-8");
 
   const task: AgentTask = {
-    taskId: "phase0a_scout",
+    taskId,
     role: "Phase 0A: Problem Scout",
     agentName,
     prompt,
@@ -433,8 +565,10 @@ export function planBootstrap(
   db: IslandDB,
   needsInlineJsonFn: (agentName: string) => boolean,
   log: (msg: string) => void = console.log,
+  stageBudgetSecs?: number,
+  retryHint?: string,
 ): PlannedBatch | null {
-  if (db.bootstrapCompleted && db.baselineId) return null;
+  if (db.bootstrapCompleted && db.baselineId && db.individuals[db.baselineId]?.valid) return null;
 
   const baseDir = path.join(db.runDir, "baseline");
   ensureDir(baseDir);
@@ -454,17 +588,21 @@ export function planBootstrap(
   const promptPath = path.join(baseDir, "prompt.md");
   const resultFile = path.join(baseDir, "agent_result.json");
   const agentName = db.config.defaultAgent;
+  const taskId = "phase0b_bootstrap";
 
   const prompt = buildBootstrapPrompt({
     db,
     candidatePath: baseCode,
     resultFile,
     inlineJsonRequired: needsInlineJsonFn(agentName),
+    stageBudgetSecs,
+    checkTimeCmd: formatCheckTimeCommand(db.runDir, taskId),
+    retryHint,
   });
   fs.writeFileSync(promptPath, prompt, "utf-8");
 
   const task: AgentTask = {
-    taskId: "phase0b_bootstrap",
+    taskId,
     role: "Phase 0B: Zero-Baseline Bootstrap",
     agentName,
     prompt,
@@ -493,8 +631,14 @@ export function planBootstrap(
 export async function finishBootstrap(
   db: IslandDB,
   log: (msg: string) => void = console.log,
+  runtimeOpts?: {
+    pool?: SolutionPool;
+    startedAtMs?: number;
+    seedConcurrency?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<Individual> {
-  if (db.bootstrapCompleted && db.baselineId && db.individuals[db.baselineId]) {
+  if (db.bootstrapCompleted && db.baselineId && db.individuals[db.baselineId]?.valid) {
     return db.individuals[db.baselineId];
   }
 
@@ -545,7 +689,10 @@ export async function finishBootstrap(
       seeds: problem.verifier.stage1Seeds,
       jsonOut: path.join(baseDir, "eval_stage1.json"),
       artifactOut: null,
+      seedConcurrency: runtimeOpts?.seedConcurrency,
+      allowMultithread: db.config.allowMultithread,
       frameworkHardLineLimit: db.config.codeLineHardLimit,
+      signal: runtimeOpts?.signal,
       sem: sem0,
     });
     if (s1Rep.valid) {
@@ -557,6 +704,7 @@ export async function finishBootstrap(
   const artOut = problem.verifier.artifactFilename
     ? path.join(baseDir, problem.verifier.artifactFilename)
     : null;
+  const collectDir = runtimeOpts?.pool ? path.join(baseDir, "eval_artifacts") : null;
   const fullJson = path.join(baseDir, "eval_full.json");
   const { report: baseRep, summary: baseTxt } = await runOfficialVerifier({
     problem,
@@ -565,9 +713,32 @@ export async function finishBootstrap(
     seeds: db.config.evalSeeds,
     jsonOut: fullJson,
     artifactOut: artOut,
+    collectAllArtifactsDir: collectDir,
+    seedConcurrency: runtimeOpts?.seedConcurrency,
+    allowMultithread: db.config.allowMultithread,
     frameworkHardLineLimit: db.config.codeLineHardLimit,
+    signal: runtimeOpts?.signal,
     sem: sem0,
   });
+
+  if (runtimeOpts?.pool && baseRep.valid && Array.isArray(baseRep.collected_artifacts)) {
+    const elapsed = runtimeOpts.startedAtMs ? Math.max(0, (Date.now() - runtimeOpts.startedAtMs) / 1000) : 0;
+    for (const art of baseRep.collected_artifacts) {
+      const adm = runtimeOpts.pool.admit({
+        solutionPath: art.path,
+        objective: art.objective,
+        metrics: art.metrics ?? {},
+        sourceAlgorithmId: "baseline",
+        sourceAlgorithmName: algoName,
+        sourceMode: "eval",
+        seed: art.seed,
+        elapsedWallSecs: elapsed,
+      });
+      if (adm.isNewBest) {
+        log(`  ★ [基线入池刷新全局最优解] ${art.objective}（seed=${art.seed}）`);
+      }
+    }
+  }
 
   const customDiag = baseRep.valid ? await runCustomDiagnoseTool(db, artOut) : "";
   if (customDiag) {
@@ -618,6 +789,8 @@ export function planGeneration(
   gen: number,
   needsInlineJsonFn: (agentName: string) => boolean,
   log: (msg: string) => void = console.log,
+  solutionContext?: SolutionLiveContext,
+  stageBudgetSecs?: number,
 ): PlannedBatch {
   const tasks: AgentTask[] = [];
   const individuals: Individual[] = [];
@@ -648,6 +821,9 @@ export function planGeneration(
       migrant,
       migrationReason: reason,
       inlineJsonRequired: needsInlineJsonFn(agentName),
+      solutionContext,
+      stageBudgetSecs,
+      checkTimeCmd: formatCheckTimeCommand(db.runDir, indId),
     });
     fs.writeFileSync(promptPath, prompt, "utf-8");
 
@@ -694,15 +870,18 @@ export function planGeneration(
   }
 
   const hasRefresh = db.specs.some((s) => s.mode === "refresh");
+  const hasBreaker = db.specs.some((s) => s.mode === "breaker");
   const hasSimplify = db.specs.some((s) => s.mode === "simplify");
   const tag =
     gen === 1
       ? "初始范式发散"
-      : hasRefresh
-        ? "范式换血与消融演化"
-        : hasSimplify
-          ? "深化与瘦身消融"
-          : "多岛深化与定向迁移";
+      : hasBreaker
+        ? "深水破壁与多岛共演化"
+        : hasRefresh
+          ? "范式换血与消融演化"
+          : hasSimplify
+            ? "深化与瘦身消融"
+            : "多岛深化与定向迁移";
 
   const batch: PlannedBatch = {
     runDir: db.runDir,
@@ -723,6 +902,12 @@ export async function finishGeneration(
   db: IslandDB,
   gen: number,
   log: (msg: string) => void = console.log,
+  runtimeOpts?: {
+    pool?: SolutionPool;
+    startedAtMs?: number;
+    seedConcurrency?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<Individual | null> {
   const genDir = path.join(db.runDir, `gen_${String(gen).padStart(2, "0")}`);
   const planRaw = readJsonIfExists<{ individuals: Individual[]; tasks: Array<Omit<AgentTask, "prompt">> }>(
@@ -732,7 +917,16 @@ export async function finishGeneration(
 
   const inds = hydrateIndividualsFromDisk(planRaw.individuals, planRaw.tasks);
   const baselineS1 = loadBaselineStage1Value(db);
-  await evaluateBatchCascade({ db, candidates: inds, baselineStage1Val: baselineS1, log });
+  await evaluateBatchCascade({
+    db,
+    candidates: inds,
+    baselineStage1Val: baselineS1,
+    log,
+    pool: runtimeOpts?.pool,
+    startedAtMs: runtimeOpts?.startedAtMs,
+    seedConcurrency: runtimeOpts?.seedConcurrency,
+    signal: runtimeOpts?.signal,
+  });
 
   db.completedGenerations = Math.max(db.completedGenerations, gen);
   db.save();
@@ -740,7 +934,7 @@ export async function finishGeneration(
 
   const champ = db.globalBest();
   if (champ?.valid) {
-    log(`=== 第 ${gen} 代验证结束 | 全局冠军: ${champ.id} (${db.formatBriefMetrics(champ)}) ===`);
+    log(`=== 第 ${gen} 代验证结束 | 算法冠军: ${champ.id} (${db.formatBriefMetrics(champ)}) ===`);
   }
   return champ;
 }
@@ -751,6 +945,8 @@ export function planMetaDirector(
   gen: number,
   needsInlineJsonFn: (agentName: string) => boolean,
   log: (msg: string) => void = console.log,
+  solutionContext?: SolutionLiveContext,
+  stageBudgetSecs?: number,
 ): PlannedBatch {
   const cfg = db.config;
   const progress = db.evaluateGenerationProgress(gen);
@@ -769,6 +965,7 @@ export function planMetaDirector(
   const promptPath = path.join(metaDir, "prompt.md");
   const resultFile = path.join(metaDir, "meta_result.json");
   const agentName = cfg.metaAgent || cfg.defaultAgent;
+  const taskId = `g${String(gen).padStart(2, "0")}_meta_director`;
 
   const prompt = buildMetaDirectorPrompt({
     db,
@@ -778,11 +975,14 @@ export function planMetaDirector(
     canStopEarly,
     resultFile,
     inlineJsonRequired: needsInlineJsonFn(agentName),
+    solutionContext,
+    stageBudgetSecs,
+    checkTimeCmd: formatCheckTimeCommand(db.runDir, taskId),
   });
   fs.writeFileSync(promptPath, prompt, "utf-8");
 
   const task: AgentTask = {
-    taskId: `g${String(gen).padStart(2, "0")}_meta_director`,
+    taskId,
     role: `G${gen} Meta-Director`,
     agentName,
     prompt,
@@ -965,6 +1165,29 @@ export function finishMetaDirector(
           bornAtGen: gen,
           mode: "refresh",
         });
+      } else if (action === "assign_refine" || action === "assign_breaker") {
+        const keepSlug = makeUniqueSlug(
+          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
+          usedSlugs,
+        );
+        const modeVal = action === "assign_breaker" ? "breaker" : "refine";
+        updatedSpecs.push({
+          idx: slot,
+          slug: keepSlug,
+          title: String(
+            nextRaw.title || `${oldSpec.title}（${modeVal === "breaker" ? "深水破壁" : "热启动精修"}）`,
+          ),
+          paradigm: String(nextRaw.paradigm || oldSpec.paradigm),
+          mission: String(
+            nextRaw.mission ||
+              (modeVal === "breaker"
+                ? "直击当前历史最优解残余冲突瓶颈，构建强力 --init 热启动定向破壁精修器"
+                : "强化 --init 精英解池深水热启动精修与长程收敛能力"),
+          ),
+          keyIdeas: Array.isArray(nextRaw.key_ideas) ? nextRaw.key_ideas.map(String) : oldSpec.keyIdeas,
+          bornAtGen: oldSpec.bornAtGen ?? 0,
+          mode: modeVal,
+        });
       } else if (action === "assign_simplify") {
         const keepSlug = makeUniqueSlug(
           sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
@@ -1057,6 +1280,8 @@ export function planSynthesis(
   db: IslandDB,
   needsInlineJsonFn: (agentName: string) => boolean,
   log: (msg: string) => void = console.log,
+  solutionContext?: SolutionLiveContext,
+  stageBudgetSecs?: number,
 ): PlannedBatch | null {
   if (!db.config.includeSynthesisPhase || db.synthesisCompleted || db.specs.length < 2) {
     return null;
@@ -1093,6 +1318,9 @@ export function planSynthesis(
       resultFile,
       donors,
       inlineJsonRequired: needsInlineJsonFn(synthAgent),
+      solutionContext,
+      stageBudgetSecs,
+      checkTimeCmd: formatCheckTimeCommand(db.runDir, indId),
     });
     fs.writeFileSync(promptPath, prompt, "utf-8");
 
@@ -1155,6 +1383,12 @@ export function planSynthesis(
 export async function finishSynthesis(
   db: IslandDB,
   log: (msg: string) => void = console.log,
+  runtimeOpts?: {
+    pool?: SolutionPool;
+    startedAtMs?: number;
+    seedConcurrency?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<Individual | null> {
   const synthRoot = path.join(db.runDir, "synthesis");
   const planRaw = readJsonIfExists<{ individuals: Individual[]; tasks: Array<Omit<AgentTask, "prompt">> }>(
@@ -1164,7 +1398,16 @@ export async function finishSynthesis(
 
   const inds = hydrateIndividualsFromDisk(planRaw.individuals, planRaw.tasks);
   const baselineS1 = loadBaselineStage1Value(db);
-  await evaluateBatchCascade({ db, candidates: inds, baselineStage1Val: baselineS1, log });
+  await evaluateBatchCascade({
+    db,
+    candidates: inds,
+    baselineStage1Val: baselineS1,
+    log,
+    pool: runtimeOpts?.pool,
+    startedAtMs: runtimeOpts?.startedAtMs,
+    seedConcurrency: runtimeOpts?.seedConcurrency,
+    signal: runtimeOpts?.signal,
+  });
 
   db.synthesisCompleted = true;
   db.save();
@@ -1205,16 +1448,58 @@ function hydrateIndividualsFromDisk(
   });
 }
 
-async function runBatchAndSaveErrors(runner: CLIBatchRunner, tasks: AgentTask[]): Promise<void> {
-  const outs = await runner.runBatch(tasks);
+export function recordBatchTaskClocks(
+  db: IslandDB,
+  tasks: AgentTask[],
+  phaseLabel: string,
+  taskBudgetSecs?: number,
+  runTiming?: { startedAtMs: number; deadlineAtMs?: number; sprintReserveSecs?: number },
+): void {
+  const now = Date.now();
+  for (const t of tasks) {
+    writeTaskClock(db.runDir, {
+      taskId: t.taskId,
+      phaseLabel: t.role || phaseLabel,
+      taskStartedAtMs: now,
+      taskDeadlineAtMs: taskBudgetSecs ? now + taskBudgetSecs * 1000 : undefined,
+      taskBudgetSecs,
+      runStartedAtMs: runTiming?.startedAtMs,
+      runDeadlineAtMs: runTiming?.deadlineAtMs,
+      sprintReserveSecs: runTiming?.sprintReserveSecs,
+      goal: db.config.goal,
+    });
+  }
+}
+
+async function runBatchAndSaveErrors(
+  runner: CLIBatchRunner,
+  tasks: AgentTask[],
+  signal?: AbortSignal,
+  onTaskDone?: (index: number, task: AgentTask, out: AgentOutput) => Promise<void> | void,
+): Promise<void> {
+  const outs = await runner.runBatch(tasks, signal, onTaskDone);
   outs.forEach((out, i) => {
     if (!out.ok) {
-      writeJsonAtomic(tasks[i].resultFile, { _error: out.error, ...out.data });
+      // 若磁盘上已由 Agent 写出包含有效业务字段的 resultFile（例如刚落盘后在收尾阶段超时），绝不覆盖损毁！
+      const existing = readJsonIfExists<Record<string, unknown>>(tasks[i].resultFile);
+      const hasValidFields = existing !== null && Object.keys(existing).some((k) => !k.startsWith("_"));
+      if (hasValidFields) {
+        writeJsonAtomic(tasks[i].resultFile, { ...existing, _warning: out.error });
+      } else {
+        writeJsonAtomic(tasks[i].resultFile, { _error: out.error, ...out.data });
+      }
     }
   });
 }
 
-/** 面向 CLI Agent（Claude / Codex / DSH / Custom）的完整 Meta-Evolve 端到端循环 */
+function mapIslandModeToFoundryRole(mode?: IslandSpec["mode"]): FoundryAlgoRole {
+  if (mode === "breaker") return "breaker";
+  if (mode === "refine") return "refine";
+  if (mode === "explore" || mode === "refresh") return "explore";
+  return "general";
+}
+
+/** 面向 CLI Agent（Claude / Codex / DSH / Custom）的完整 Meta-Evolve 端到端循环（统一支持 algorithm 与 solution 双目标） */
 export async function runEvolutionWithCLI(
   opts: RunOptions,
   runner: CLIBatchRunner,
@@ -1224,52 +1509,1038 @@ export async function runEvolutionWithCLI(
   const db = await initOrResumeRun(opts, log);
   const needsInline = (a: string) => runner.needsInlineJson(a);
 
-  // 阶段 0A：Scout 自主侦察
-  const scoutBatch = planScout(db, needsInline, log);
-  if (scoutBatch) {
-    phase(scoutBatch.phaseLabel);
-    await runBatchAndSaveErrors(runner, scoutBatch.tasks);
-    finishScout(db, log);
+  if (db.config.goal === "solution") {
+    return await runSolutionCoEvolutionWithCLI(db, runner, needsInline, log, phase);
   }
 
-  // 阶段 0B：冷启动或外部基线验证
-  if (!db.bootstrapCompleted) {
-    const bootBatch = planBootstrap(db, needsInline, log);
-    if (bootBatch) {
-      phase(bootBatch.phaseLabel);
-      await runBatchAndSaveErrors(runner, bootBatch.tasks);
-    } else {
-      phase("Phase 0B: 参考基线官方验证");
+  // ===== 目标 A：algorithm（冷启动单核算法公平演化 + 统一阶段时间护栏与实时倒计时） =====
+  const timeoutScale = runner.getTimeoutScale(db.config.defaultAgent);
+  const algoBudgets = computeAlgorithmStageBudgets(timeoutScale, db.config.wallBudgetSecs);
+  const startedAtMs = db.startedAtMs ?? Date.now();
+  const deadlineAtMs = db.config.wallBudgetSecs ? startedAtMs + db.config.wallBudgetSecs * 1000 : undefined;
+  db.startedAtMs = startedAtMs;
+  if (deadlineAtMs !== undefined) db.deadlineAtMs = deadlineAtMs;
+  db.save();
+
+  const runTiming = { startedAtMs, deadlineAtMs, sprintReserveSecs: 0 };
+  const wallAbort = new AbortController();
+  const wallTimer =
+    deadlineAtMs !== undefined
+      ? setTimeout(
+          () => {
+            log(`\n[总控] algorithm 模式已达总墙钟预算上限，收敛当前批次并输出最终报告。`);
+            wallAbort.abort();
+          },
+          Math.max(0, deadlineAtMs - Date.now()),
+        )
+      : null;
+
+  const remainingBudgetSecs = () =>
+    deadlineAtMs !== undefined ? Math.max(0, (deadlineAtMs - Date.now()) / 1000) : Number.POSITIVE_INFINITY;
+  const capStage = (baseSecs: number): number => {
+    const rem = remainingBudgetSecs();
+    if (!Number.isFinite(rem)) return baseSecs;
+    return Math.max(60, Math.min(baseSecs, Math.floor(rem)));
+  };
+
+  log(
+    `[算法演化时间护栏] scale=${timeoutScale}${db.config.wallBudgetSecs ? ` | 总墙钟=${formatDurationSecs(db.config.wallBudgetSecs)}` : ""} | 0A=${formatDurationSecs(algoBudgets.scoutTimeoutSecs)}, 0B=${formatDurationSecs(algoBudgets.bootstrapTimeoutSecs)}, 单代=${formatDurationSecs(algoBudgets.islandTimeoutSecs)}, Meta=${formatDurationSecs(algoBudgets.metaTimeoutSecs)}, 融合=${formatDurationSecs(algoBudgets.synthesisTimeoutSecs)}`,
+  );
+
+  try {
+    if (!wallAbort.signal.aborted && remainingBudgetSecs() > 90) {
+      const scoutCap = capStage(algoBudgets.scoutTimeoutSecs);
+      const scoutBatch = planScout(db, needsInline, log, scoutCap);
+      if (scoutBatch) {
+        phase(`${scoutBatch.phaseLabel}（时间上限 ${formatDurationSecs(scoutCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          scoutBatch.tasks,
+          scoutBatch.phaseLabel,
+          wallAbort.signal,
+          scoutCap,
+          runTiming,
+        );
+        finishScout(db, log);
+      }
     }
-    await finishBootstrap(db, log);
-  }
 
-  // 阶段 1..G：自适应或固定代数多岛演化 + 每代 Meta-Director 元反思
-  if (!db.stoppedEarly) {
-    const cap = db.config.mode === "fixed" ? db.config.generations : db.config.maxGenerations;
-    for (let gen = db.completedGenerations + 1; gen <= cap; gen++) {
-      const batch = planGeneration(db, gen, needsInline, log);
-      phase(batch.phaseLabel);
-      await runBatchAndSaveErrors(runner, batch.tasks);
-      await finishGeneration(db, gen, log);
+    // 阶段 0B：带最多 2 次自动重试，保障拿到合法冷启动基线
+    const maxBootAttempts = 2;
+    let bootRetryHint: string | undefined;
+    for (let attempt = 1; attempt <= maxBootAttempts; attempt++) {
+      if (db.bootstrapCompleted && db.baselineId && db.individuals[db.baselineId]?.valid) break;
+      if (wallAbort.signal.aborted || remainingBudgetSecs() <= 90) break;
 
-      const metaBatch = planMetaDirector(db, gen, needsInline, log);
-      phase(metaBatch.phaseLabel);
-      await runBatchAndSaveErrors(runner, metaBatch.tasks);
-      const metaRes = finishMetaDirector(db, gen, log);
-      if (metaRes.shouldStop) break;
+      const bootCap = capStage(algoBudgets.bootstrapTimeoutSecs);
+      const bootBatch = planBootstrap(db, needsInline, log, bootCap, bootRetryHint);
+      if (bootBatch) {
+        phase(
+          `${bootBatch.phaseLabel}${attempt > 1 ? `（第 ${attempt} 次重试）` : ""}（时间上限 ${formatDurationSecs(bootCap)}）`,
+        );
+        await runBatchWithCap(
+          db,
+          runner,
+          bootBatch.tasks,
+          bootBatch.phaseLabel,
+          wallAbort.signal,
+          bootCap,
+          runTiming,
+        );
+      } else {
+        phase("Phase 0B: 参考基线官方验证");
+      }
+      const baseInd = await finishBootstrap(db, log, { signal: wallAbort.signal });
+      if (baseInd.valid) break;
+      bootRetryHint = baseInd.error || "未产出合法基线文件";
+      if (attempt < maxBootAttempts && !wallAbort.signal.aborted && remainingBudgetSecs() > 180) {
+        log(`[Phase 0B 门禁] 第 ${attempt} 次基线未通过（${bootRetryHint.slice(0, 120)}），自动发起重试...`);
+        db.bootstrapCompleted = false;
+        db.save();
+      }
     }
+
+    if (!db.stoppedEarly && !wallAbort.signal.aborted) {
+      const cap = db.config.mode === "fixed" ? db.config.generations : db.config.maxGenerations;
+      for (let gen = db.completedGenerations + 1; gen <= cap; gen++) {
+        if (wallAbort.signal.aborted || remainingBudgetSecs() <= 120) break;
+        const islandCap = capStage(algoBudgets.islandTimeoutSecs);
+        const batch = planGeneration(db, gen, needsInline, log, undefined, islandCap);
+        phase(`${batch.phaseLabel}（时间上限 ${formatDurationSecs(islandCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          batch.tasks,
+          batch.phaseLabel,
+          wallAbort.signal,
+          islandCap,
+          runTiming,
+        );
+        if (wallAbort.signal.aborted) break;
+        await finishGeneration(db, gen, log, { signal: wallAbort.signal });
+
+        if (wallAbort.signal.aborted || remainingBudgetSecs() <= 90) break;
+        const metaCap = capStage(algoBudgets.metaTimeoutSecs);
+        const metaBatch = planMetaDirector(db, gen, needsInline, log, undefined, metaCap);
+        phase(`${metaBatch.phaseLabel}（时间上限 ${formatDurationSecs(metaCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          metaBatch.tasks,
+          metaBatch.phaseLabel,
+          wallAbort.signal,
+          metaCap,
+          runTiming,
+        );
+        const metaRes = finishMetaDirector(db, gen, log);
+        if (metaRes.shouldStop) break;
+      }
+    }
+
+    if (!wallAbort.signal.aborted && remainingBudgetSecs() > 120) {
+      const synthCap = capStage(algoBudgets.synthesisTimeoutSecs);
+      const synthBatch = planSynthesis(db, needsInline, log, undefined, synthCap);
+      if (synthBatch) {
+        phase(`${synthBatch.phaseLabel}（时间上限 ${formatDurationSecs(synthCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          synthBatch.tasks,
+          synthBatch.phaseLabel,
+          wallAbort.signal,
+          synthCap,
+          runTiming,
+        );
+        if (!wallAbort.signal.aborted) {
+          await finishSynthesis(db, log, { signal: wallAbort.signal });
+        }
+      }
+    }
+  } finally {
+    if (wallTimer) clearTimeout(wallTimer);
   }
 
-  // 最终阶段：跨岛融合与精简重铸
-  const synthBatch = planSynthesis(db, needsInline, log);
-  if (synthBatch) {
-    phase(synthBatch.phaseLabel);
-    await runBatchAndSaveErrors(runner, synthBatch.tasks);
-    await finishSynthesis(db, log);
+  db.runCompleted = true;
+  if (!db.stopReason) {
+    db.stopReason = wallAbort.signal.aborted
+      ? `已达总墙钟预算上限（完成至 G${db.completedGenerations}）`
+      : `已完成全部演化代数（G${db.completedGenerations}）与终极融合`;
   }
-
   db.syncChampionFiles(db.config.syncBestToTarget);
+  db.save();
   db.writeMarkdownReport();
   return db;
+}
+
+/** 在 solution 模式下为单批 Agent 任务叠加单批上限，防止个别 Agent 陷入长循环拖慢整场总预算 */
+function createBatchSignal(
+  parent: AbortSignal,
+  maxBatchSecs: number,
+): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  if (parent.aborted) {
+    ctrl.abort();
+    return { signal: ctrl.signal, cleanup: () => {} };
+  }
+  parent.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), Math.max(30, maxBatchSecs) * 1000);
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+async function runBatchWithCap(
+  db: IslandDB,
+  runner: CLIBatchRunner,
+  tasks: AgentTask[],
+  phaseLabel: string,
+  parentSignal: AbortSignal,
+  maxBatchSecs: number,
+  runTiming: { startedAtMs: number; deadlineAtMs?: number; sprintReserveSecs?: number },
+  onTaskDone?: (index: number, task: AgentTask, out: AgentOutput) => Promise<void> | void,
+): Promise<void> {
+  recordBatchTaskClocks(db, tasks, phaseLabel, maxBatchSecs, runTiming);
+  const { signal, cleanup } = createBatchSignal(parentSignal, maxBatchSecs);
+  try {
+    await runBatchAndSaveErrors(runner, tasks, signal, onTaskDone);
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * 目标 B（solution）：限定总算力（cores × wallBudgetSecs）的双轨共演化极限求解闭环：
+ * - 严格保持 0A（Scout 侦察）-> 0B（Bootstrap 基线，带失败自动重试）-> 多岛演化顺序；
+ * - 所有阶段时长、冲刺时长与长短轨工作片时长均随 wallBudgetSecs 平滑伸缩并合理封顶（适配 1 小时至 1 周）；
+ * - 后台轨：SolutionFoundry 多核解池工厂采用长短轨混合调度全程异步运行，单岛一落盘即流式热注入，末期拉满全核冲刺。
+ */
+async function runSolutionCoEvolutionWithCLI(
+  db: IslandDB,
+  runner: CLIBatchRunner,
+  needsInline: (agentName: string) => boolean,
+  log: (msg: string) => void,
+  phase: (name: string) => void,
+): Promise<IslandDB> {
+  const wallBudgetSecs = db.config.wallBudgetSecs ?? 3600;
+  const cores = Math.max(1, db.config.cores);
+  const timeoutScale = runner.getTimeoutScale(db.config.defaultAgent);
+  const sched = computeStageSchedule(wallBudgetSecs, db.config.sprintRatio, timeoutScale);
+  const startedAtMs = db.startedAtMs ?? Date.now();
+  const deadlineAtMs = startedAtMs + wallBudgetSecs * 1000;
+  const sprintReserveSecs = sched.sprintReserveSecs;
+  const evolutionCutoffMs = deadlineAtMs - sprintReserveSecs * 1000;
+  const runTiming = { startedAtMs, deadlineAtMs, sprintReserveSecs };
+
+  db.startedAtMs = startedAtMs;
+  db.deadlineAtMs = deadlineAtMs;
+  db.save();
+
+  const remainingWallSecs = () => Math.max(0, (deadlineAtMs - Date.now()) / 1000);
+  const elapsedWallSecs = () => Math.max(0, (Date.now() - startedAtMs) / 1000);
+  const secsBeforeSprint = () => Math.max(0, (evolutionCutoffMs - Date.now()) / 1000);
+
+  log(
+    `[动态阶段排期] 总预算=${formatDurationSecs(wallBudgetSecs)}（scale=${timeoutScale}）| 0A=${formatDurationSecs(sched.scoutTimeoutSecs)}, 0B=${formatDurationSecs(sched.bootstrapTimeoutSecs)}, 单代=${formatDurationSecs(sched.islandTimeoutSecs)}, Meta=${formatDurationSecs(sched.metaTimeoutSecs)}, 终极全核冲刺=${formatDurationSecs(sprintReserveSecs)}, 工厂工作片=后台(${sched.foundryBgWorkSecs}s短/${sched.foundryBgLongWorkSecs}s长) / 冲刺(${sched.foundrySprintWorkSecs}s短/${sched.foundrySprintLongWorkSecs}s长)`,
+  );
+
+  // 后台协同期间为 rustc 编译与 Agent 快速自测预留 2~4 核，防止自测争抢超时；冲刺期拉满全部 cores
+  const reserveCores = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
+  const bgCores = Math.max(1, cores - reserveCores);
+  const evalCores = Math.max(1, Math.min(4, Math.floor(cores / 3)));
+
+  const pool = new SolutionPool({
+    runDir: db.runDir,
+    problem: db.problem,
+    poolSize: db.config.poolSize,
+  });
+  const foundry = new SolutionFoundry({
+    problem: db.problem,
+    pool,
+    workDir: path.join(db.runDir, "foundry"),
+    startedAtMs,
+    deadlineAtMs,
+    maxCores: cores,
+    initialTargetCores: bgCores,
+    bgWorkUnitSecs: sched.foundryBgWorkSecs,
+    bgLongWorkUnitSecs: sched.foundryBgLongWorkSecs,
+    sprintWorkUnitSecs: sched.foundrySprintWorkSecs,
+    sprintLongWorkUnitSecs: sched.foundrySprintLongWorkSecs,
+    log,
+  });
+
+  // 前台演化截止控制：到达冲刺期时干净中止尚在推理的 Agent，保障全核终极冲刺
+  const evoAbort = new AbortController();
+  const evoCutoffDelayMs = Math.max(0, evolutionCutoffMs - Date.now());
+  const evoCutoffTimer = setTimeout(() => {
+    log(
+      `\n[总控] 已进入终极全核冲刺窗口（剩余 ${formatDurationSecs(remainingWallSecs())}），收敛前台 Agent 并准备释放全部 ${cores} 核！`,
+    );
+    evoAbort.abort();
+  }, evoCutoffDelayMs);
+
+  const buildLiveContext = async (): Promise<SolutionLiveContext> => {
+    const bestSol = pool.bestSolution();
+    const bestDiag = bestSol ? await runCustomDiagnoseTool(db, bestSol.filePath) : "";
+    return {
+      poolSummary: pool.formatSummary(elapsedWallSecs(), 8),
+      bestSolutionPath: bestSol?.filePath,
+      bestObjective: bestSol?.objective ?? null,
+      bestSolutionDiag: bestDiag,
+      foundryStats: foundry.formatStatsForPrompt(),
+      remainingWallSecs: remainingWallSecs(),
+      totalWallSecs: wallBudgetSecs,
+      cores,
+    };
+  };
+
+  // 若断点续跑，先将历史有效算法全部重新注入多核工厂
+  const existingValids = db.validIndividuals();
+  if (existingValids.length > 0) {
+    for (const ind of existingValids.slice(0, 12)) {
+      const spec = db.specs.find((s) => s.idx === ind.islandIdx);
+      await foundry.registerAlgorithm({
+        id: ind.id,
+        name: ind.algorithmName || ind.islandSlug,
+        codePath: ind.codePath,
+        role: mapIslandModeToFoundryRole(spec?.mode),
+        evalStagnationRate: ind.metrics.stagnant_fraction,
+        evalWarmDelta: ind.warmDelta ?? null,
+      });
+    }
+    if (foundry.algorithmCount > 0) {
+      await foundry.start();
+    }
+  }
+
+  try {
+    // 阶段 0A：Scout 自主侦察（始终先于 0B，符合先认知后构建的逻辑）
+    if (secsBeforeSprint() > 120) {
+      const scoutCap = Math.min(sched.scoutTimeoutSecs, Math.max(120, Math.floor(secsBeforeSprint() * 0.45)));
+      const scoutBatch = planScout(db, needsInline, log, scoutCap);
+      if (scoutBatch) {
+        phase(`${scoutBatch.phaseLabel}（时间上限 ${formatDurationSecs(scoutCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          scoutBatch.tasks,
+          scoutBatch.phaseLabel,
+          evoAbort.signal,
+          scoutCap,
+          runTiming,
+        );
+        finishScout(db, log);
+      }
+    }
+
+    // 阶段 0B：零基线构建（带最多 2 次自动重试，力保拿到合法基线并立即点火启动多核工厂再进 G1）
+    const maxBootAttempts = 2;
+    let bootRetryHint: string | undefined;
+    for (let attempt = 1; attempt <= maxBootAttempts; attempt++) {
+      if (db.bootstrapCompleted && db.baselineId && db.individuals[db.baselineId]?.valid) break;
+      if (evoAbort.signal.aborted || secsBeforeSprint() <= 90) break;
+
+      const bootCap = Math.min(
+        sched.bootstrapTimeoutSecs,
+        Math.max(120, Math.floor(secsBeforeSprint() * 0.5)),
+      );
+      const bootBatch = planBootstrap(db, needsInline, log, bootCap, bootRetryHint);
+      if (bootBatch) {
+        phase(
+          `${bootBatch.phaseLabel}${attempt > 1 ? `（第 ${attempt} 次重试）` : ""}（时间上限 ${formatDurationSecs(bootCap)}）`,
+        );
+        await runBatchWithCap(
+          db,
+          runner,
+          bootBatch.tasks,
+          bootBatch.phaseLabel,
+          evoAbort.signal,
+          bootCap,
+          runTiming,
+        );
+      } else {
+        phase("Phase 0B: 参考基线官方验证");
+      }
+      const baseInd = await finishBootstrap(db, log, {
+        pool,
+        startedAtMs,
+        seedConcurrency: Math.min(2, evalCores),
+        signal: evoAbort.signal,
+      });
+      if (baseInd.valid) {
+        await foundry.registerAlgorithm({
+          id: baseInd.id,
+          name: baseInd.algorithmName || "baseline",
+          codePath: baseInd.codePath,
+          role: "general",
+          evalStagnationRate: baseInd.metrics.stagnant_fraction,
+          evalWarmDelta: baseInd.warmDelta ?? null,
+        });
+        await foundry.start();
+        break;
+      }
+      bootRetryHint = baseInd.error || "未产出合法基线文件";
+      if (attempt < maxBootAttempts && !evoAbort.signal.aborted && secsBeforeSprint() > 180) {
+        log(`[Phase 0B 门禁] 第 ${attempt} 次基线未通过（${bootRetryHint.slice(0, 120)}），自动发起重试...`);
+        db.bootstrapCompleted = false;
+        db.save();
+      }
+    }
+
+    // 阶段 1..G：双轨共演化（前台多岛算法+破壁器演化 || 后台多核解池工厂持续冲刷 + 流式热注入）
+    if (!db.stoppedEarly) {
+      const cap = db.config.mode === "fixed" ? db.config.generations : db.config.maxGenerations;
+      for (let gen = db.completedGenerations + 1; gen <= cap; gen++) {
+        if (evoAbort.signal.aborted || secsBeforeSprint() < 120) {
+          log(
+            `[总控] 距终极冲刺窗口不足 120s（剩余 ${formatDurationSecs(remainingWallSecs())}），结束新代数派发，转入全核冲刺。`,
+          );
+          break;
+        }
+
+        const islandCap = Math.min(
+          sched.islandTimeoutSecs,
+          Math.max(120, Math.floor(secsBeforeSprint() - 45)),
+        );
+        const liveCtx = await buildLiveContext();
+        const batch = planGeneration(db, gen, needsInline, log, liveCtx, islandCap);
+        phase(
+          `${batch.phaseLabel}（本代上限 ${formatDurationSecs(islandCap)}，墙钟剩余 ${formatDurationSecs(remainingWallSecs())}，当前最优解=${pool.bestObjective ?? "-"}）`,
+        );
+
+        // 前台 Agent 推理期间，后台工厂稳态运行 bgCores 核；单岛一旦完成并合规，立刻流式热注入工厂！
+        if (foundry.isRunning) foundry.setTargetCores(bgCores, false);
+        const streamedIds = new Set<string>();
+        await runBatchWithCap(
+          db,
+          runner,
+          batch.tasks,
+          batch.phaseLabel,
+          evoAbort.signal,
+          islandCap,
+          runTiming,
+          async (idx, task) => {
+            if (remainingWallSecs() <= 30) return;
+            if (!fs.existsSync(task.candidatePath)) return;
+            const policyErr = checkCandidatePolicy(
+              db.problem,
+              task.candidatePath,
+              db.config.codeLineHardLimit,
+              { allowMultithread: db.config.allowMultithread },
+            );
+            if (policyErr !== null) return;
+            const ind = batch.individuals[idx];
+            const spec = db.specs.find((s) => s.idx === ind.islandIdx);
+            const ok = await foundry.registerAlgorithm({
+              id: ind.id,
+              name: ind.islandSlug,
+              codePath: task.candidatePath,
+              role: mapIslandModeToFoundryRole(spec?.mode),
+            });
+            if (ok) {
+              streamedIds.add(ind.id);
+              if (!foundry.isRunning) await foundry.start();
+            }
+          },
+        );
+
+        if (remainingWallSecs() <= 25) break;
+
+        // 短暂让渡部分核心给官方快速验证（冷启动多种子 + 热启动同步并发），剔除未过验证的流式算法，回写实测停滞率与热启动Δ
+        if (foundry.isRunning) foundry.setTargetCores(Math.max(1, bgCores - evalCores), false);
+        await finishGeneration(db, gen, log, {
+          pool,
+          startedAtMs,
+          seedConcurrency: Math.min(3, evalCores),
+        });
+
+        const genInds = Object.values(db.individuals).filter((i) => i.generation === gen);
+        for (const ind of genInds) {
+          if (!ind.valid) {
+            if (streamedIds.has(ind.id)) foundry.unregisterAlgorithm(ind.id);
+            continue;
+          }
+          const spec = db.specs.find((s) => s.idx === ind.islandIdx);
+          await foundry.registerAlgorithm({
+            id: ind.id,
+            name: ind.algorithmName || ind.islandSlug,
+            codePath: ind.codePath,
+            role: mapIslandModeToFoundryRole(spec?.mode),
+            evalStagnationRate: ind.metrics.stagnant_fraction,
+            evalWarmDelta: ind.warmDelta ?? null,
+          });
+        }
+        if (!foundry.isRunning && foundry.algorithmCount > 0) {
+          await foundry.start();
+        } else if (foundry.isRunning) {
+          foundry.setTargetCores(bgCores, false);
+        }
+
+        // 若距离冲刺期还有充足时间，运行解驱动 Meta-Director 元反思与深水破壁调度
+        if (evoAbort.signal.aborted || secsBeforeSprint() < 90) {
+          break;
+        }
+        const metaCap = Math.min(sched.metaTimeoutSecs, Math.max(90, Math.floor(secsBeforeSprint() - 30)));
+        const metaCtx = await buildLiveContext();
+        const metaBatch = planMetaDirector(db, gen, needsInline, log, metaCtx, metaCap);
+        phase(
+          `${metaBatch.phaseLabel}（上限 ${formatDurationSecs(metaCap)}，当前最优解=${pool.bestObjective ?? "-"}）`,
+        );
+        await runBatchWithCap(
+          db,
+          runner,
+          metaBatch.tasks,
+          metaBatch.phaseLabel,
+          evoAbort.signal,
+          metaCap,
+          runTiming,
+        );
+        const metaRes = finishMetaDirector(db, gen, log);
+        if (metaRes.shouldStop) break;
+      }
+    }
+
+    // 终极融合（若在进入全核冲刺前尚有余裕时间）
+    if (!evoAbort.signal.aborted && secsBeforeSprint() >= 150) {
+      const synthCap = Math.min(
+        sched.synthesisTimeoutSecs,
+        Math.max(120, Math.floor(secsBeforeSprint() - 45)),
+      );
+      const synthCtx = await buildLiveContext();
+      const synthBatch = planSynthesis(db, needsInline, log, synthCtx, synthCap);
+      if (synthBatch) {
+        phase(`${synthBatch.phaseLabel}（上限 ${formatDurationSecs(synthCap)}）`);
+        await runBatchWithCap(
+          db,
+          runner,
+          synthBatch.tasks,
+          synthBatch.phaseLabel,
+          evoAbort.signal,
+          synthCap,
+          runTiming,
+        );
+        if (remainingWallSecs() > 25) {
+          if (foundry.isRunning) foundry.setTargetCores(Math.max(1, bgCores - evalCores), false);
+          await finishSynthesis(db, log, {
+            pool,
+            startedAtMs,
+            seedConcurrency: Math.min(3, evalCores),
+          });
+          const synthValids = Object.values(db.individuals).filter((i) => i.role === "synthesis" && i.valid);
+          for (const ind of synthValids) {
+            await foundry.registerAlgorithm({
+              id: ind.id,
+              name: ind.algorithmName || ind.islandSlug,
+              codePath: ind.codePath,
+              role: "refine",
+              evalStagnationRate: ind.metrics.stagnant_fraction,
+              evalWarmDelta: ind.warmDelta ?? null,
+            });
+          }
+        }
+      }
+    }
+
+    // ===== 终极全核冲刺期：100% 释放全部 cores 给多核解池工厂直到墙钟耗尽 =====
+    clearTimeout(evoCutoffTimer);
+    if (foundry.algorithmCount > 0 && remainingWallSecs() > 10) {
+      phase(
+        `终极全核冲刺（释放全部 ${cores}/${cores} 核 | 算法组合=${foundry.algorithmCount} 个 | 剩余 ${formatDurationSecs(remainingWallSecs())}）`,
+      );
+      if (!foundry.isRunning) {
+        await foundry.start();
+      }
+      foundry.setTargetCores(cores, true);
+
+      // 每 60 秒输出一次心跳转播并刷新报告，确保长时间运行可观测
+      const progressTimer = setInterval(() => {
+        const s = foundry.getSummary();
+        log(
+          `  [全核冲刺心跳] 已过 ${formatDurationSecs(elapsedWallSecs())} / 剩余 ${formatDurationSecs(remainingWallSecs())} | 历史最优=${pool.bestObjective ?? "-"} | 在池=${pool.size} | 累计求解=${s.totalWorkersRuns} 次 (CPU=${formatDurationSecs(s.totalCpuSecs)})`,
+        );
+        db.foundrySummary = s;
+        db.save();
+        db.writeMarkdownReport();
+      }, 60_000);
+
+      try {
+        db.foundrySummary = await foundry.waitUntilDeadline();
+      } finally {
+        clearInterval(progressTimer);
+      }
+    } else {
+      db.foundrySummary = await foundry.stopAndWait(true);
+    }
+  } finally {
+    clearTimeout(evoCutoffTimer);
+    if (foundry.isRunning) {
+      db.foundrySummary = await foundry.stopAndWait(true);
+    }
+  }
+
+  // 最终官方独立复核冠军解并写入最终报告
+  const bestSol = pool.bestSolution();
+  if (bestSol && fs.existsSync(pool.championArtifactPath)) {
+    const check = await scoreSolutionFile(db.problem, pool.championArtifactPath);
+    log(
+      `[最终独立验算] ${pool.championArtifactPath} -> valid=${check.valid}, objective=${check.objective ?? "-"}`,
+    );
+  }
+  db.runCompleted = true;
+  if (!db.stopReason) {
+    db.stopReason = `已完整执行总墙钟预算（${formatDurationSecs(wallBudgetSecs)}）并完成全核冲刺收尾`;
+  }
+  db.syncChampionFiles(db.config.syncBestToTarget);
+  db.save();
+  db.writeMarkdownReport();
+  return db;
+}
+
+/** 独立多核解池求解命令（`bun src/cli.ts solve`）：给定一个或多个已演化算法与总预算，全核协作求解 */
+export async function runStandaloneSolve(opts: {
+  problem: ProblemConfig;
+  algorithmPaths: string[];
+  fromRunDir?: string;
+  initSolutionPaths?: string[];
+  wallBudgetSecs: number;
+  cores: number;
+  poolSize?: number;
+  outDir?: string;
+  log?: (msg: string) => void;
+}): Promise<{ outDir: string; pool: SolutionPool; summary: FoundrySummary }> {
+  const log = opts.log ?? console.log;
+  const outDir = path.resolve(
+    opts.outDir ?? path.join(RESULTS_DIR, opts.problem.name, `solve_${runTimestampSlug()}`),
+  );
+  ensureDir(outDir);
+
+  const algoInputs: Array<{ id: string; name: string; codePath: string; role: FoundryAlgoRole }> = [];
+  const seenPaths = new Set<string>();
+
+  for (let i = 0; i < opts.algorithmPaths.length; i++) {
+    const p = path.resolve(opts.algorithmPaths[i]);
+    if (!fs.existsSync(p) || seenPaths.has(p)) continue;
+    seenPaths.add(p);
+    algoInputs.push({
+      id: `algo_${i}_${path.basename(p, path.extname(p))}`,
+      name: path.basename(p),
+      codePath: p,
+      role: "general",
+    });
+  }
+
+  const initPaths = [...(opts.initSolutionPaths ?? [])];
+  if (opts.fromRunDir) {
+    const fromDir = path.resolve(opts.fromRunDir);
+    if (fs.existsSync(path.join(fromDir, "state.json"))) {
+      const prevDb = IslandDB.load(fromDir, opts.problem);
+      for (const ind of prevDb.validIndividuals().slice(0, 12)) {
+        const p = path.resolve(ind.codePath);
+        if (!fs.existsSync(p) || seenPaths.has(p)) continue;
+        seenPaths.add(p);
+        const spec = prevDb.specs.find((s) => s.idx === ind.islandIdx);
+        algoInputs.push({
+          id: ind.id,
+          name: ind.algorithmName || ind.islandSlug,
+          codePath: p,
+          role: mapIslandModeToFoundryRole(spec?.mode),
+        });
+      }
+      const prevPool = readJsonIfExists<SolutionPoolState>(path.join(fromDir, "solutions", "pool.json"));
+      if (prevPool) {
+        for (const s of prevPool.solutions.slice(0, 8)) {
+          if (fs.existsSync(s.filePath)) initPaths.push(s.filePath);
+        }
+      }
+    }
+  }
+
+  if (algoInputs.length === 0) {
+    throw new Error("未找到任何可用的候选求解器文件（请提供 --algorithm <file> 或 --from-run <run_dir>）。");
+  }
+
+  const startedAtMs = Date.now();
+  const deadlineAtMs = startedAtMs + opts.wallBudgetSecs * 1000;
+  const pool = new SolutionPool({
+    runDir: outDir,
+    problem: opts.problem,
+    poolSize: opts.poolSize ?? 24,
+  });
+
+  // 预导入初始解并全部过官方评分器核验
+  for (let i = 0; i < initPaths.length; i++) {
+    const sp = path.resolve(initPaths[i]);
+    if (!fs.existsSync(sp)) continue;
+    const sc = await scoreSolutionFile(opts.problem, sp);
+    if (sc.valid && sc.objective !== undefined && Number.isFinite(sc.objective)) {
+      pool.admit({
+        solutionPath: sp,
+        objective: sc.objective,
+        metrics: sc.metrics ?? {},
+        sourceAlgorithmId: "init_seed",
+        sourceAlgorithmName: path.basename(sp),
+        sourceMode: "eval",
+        seed: i,
+        elapsedWallSecs: 0,
+      });
+    }
+  }
+
+  const foundry = new SolutionFoundry({
+    problem: opts.problem,
+    pool,
+    workDir: path.join(outDir, "foundry"),
+    startedAtMs,
+    deadlineAtMs,
+    maxCores: opts.cores,
+    initialTargetCores: opts.cores,
+    log,
+  });
+
+  log(
+    `启动独立多核求解（问题=${opts.problem.name}，${opts.cores} 核 × ${formatDurationSecs(opts.wallBudgetSecs)}，候选算法=${algoInputs.length} 个，初始池=${pool.size} 个）`,
+  );
+  for (const a of algoInputs) {
+    await foundry.registerAlgorithm(a);
+  }
+  if (foundry.algorithmCount === 0) {
+    throw new Error("所有候选算法均编译失败，无法启动多核求解。");
+  }
+
+  await foundry.start();
+  foundry.setTargetCores(opts.cores, true);
+  const progressTimer = setInterval(() => {
+    const s = foundry.getSummary();
+    log(
+      `  [多核求解心跳] 已过 ${formatDurationSecs((Date.now() - startedAtMs) / 1000)} / 剩余 ${formatDurationSecs(foundry.remainingWallSecs())} | 历史最优=${pool.bestObjective ?? "-"} | 在池=${pool.size} | 累计求解=${s.totalWorkersRuns} 次`,
+    );
+  }, 60_000);
+
+  let summary: FoundrySummary;
+  try {
+    summary = await foundry.waitUntilDeadline();
+  } finally {
+    clearInterval(progressTimer);
+  }
+
+  writeJsonAtomic(path.join(outDir, "solve_summary.json"), {
+    problem: opts.problem.name,
+    cores: opts.cores,
+    wallBudgetSecs: opts.wallBudgetSecs,
+    bestObjective: pool.bestObjective,
+    championArtifactPath: pool.championArtifactPath,
+    summary,
+  });
+  return { outDir, pool, summary };
+}
+
+// ============================================================================
+// 面向外部编排器（antigravity/workflow.py `step` 协议）的解池上下文与多核守护原语
+// ============================================================================
+
+export interface FoundryDaemonCommand {
+  targetCores?: number;
+  sprintMode?: boolean;
+  stop?: boolean;
+  syncDbSeq?: number;
+  streamedCandidates?: Array<{
+    id: string;
+    name: string;
+    codePath: string;
+    role: FoundryAlgoRole;
+  }>;
+}
+
+export interface FoundryDaemonStatus {
+  pid: number;
+  alive: boolean;
+  updatedAtMs: number;
+  algorithmCount: number;
+  statsForPrompt: string;
+  summary: FoundrySummary;
+}
+
+export function getFoundryDaemonPaths(runDir: string): {
+  foundryDir: string;
+  inboxDir: string;
+  cmdPath: string;
+  statusPath: string;
+} {
+  const foundryDir = path.join(path.resolve(runDir), "foundry");
+  return {
+    foundryDir,
+    inboxDir: path.join(foundryDir, "inbox"),
+    cmdPath: path.join(foundryDir, "daemon_cmd.json"),
+    statusPath: path.join(foundryDir, "daemon_status.json"),
+  };
+}
+
+export function isFoundryDaemonAlive(runDir: string): boolean {
+  const { statusPath } = getFoundryDaemonPaths(runDir);
+  const st = readJsonIfExists<FoundryDaemonStatus>(statusPath);
+  return Boolean(st?.alive && Date.now() - Number(st.updatedAtMs ?? 0) < 15_000);
+}
+
+/** 原子合并更新 `foundry/daemon_cmd.json`（供 step 控制命令与 workflow.py 调度后台多核工厂） */
+export function updateFoundryDaemonCommand(
+  runDir: string,
+  patch: Partial<FoundryDaemonCommand> & {
+    addStreamedCandidate?: { id: string; name: string; codePath: string; role: FoundryAlgoRole };
+    bumpSyncDb?: boolean;
+  },
+): FoundryDaemonCommand {
+  const { foundryDir, cmdPath } = getFoundryDaemonPaths(runDir);
+  ensureDir(foundryDir);
+  const prev = readJsonIfExists<FoundryDaemonCommand>(cmdPath) ?? {};
+  const streamed = Array.isArray(prev.streamedCandidates) ? [...prev.streamedCandidates] : [];
+  if (patch.addStreamedCandidate) {
+    const idx = streamed.findIndex((c) => c.id === patch.addStreamedCandidate?.id);
+    if (idx >= 0) streamed[idx] = patch.addStreamedCandidate;
+    else streamed.push(patch.addStreamedCandidate);
+  }
+  const next: FoundryDaemonCommand = {
+    targetCores: patch.targetCores ?? prev.targetCores,
+    sprintMode: patch.sprintMode ?? prev.sprintMode,
+    stop: patch.stop ?? prev.stop,
+    syncDbSeq: patch.bumpSyncDb ? (prev.syncDbSeq ?? 0) + 1 : (patch.syncDbSeq ?? prev.syncDbSeq),
+    streamedCandidates: patch.streamedCandidates ?? streamed,
+  };
+  writeJsonAtomic(cmdPath, next);
+  return next;
+}
+
+/** 从磁盘只读构建 solution 模式的实时解池上下文（供 `step plan-gen/plan-meta/plan-synthesis` 使用） */
+export async function buildStepLiveContext(db: IslandDB): Promise<SolutionLiveContext | undefined> {
+  if (db.config.goal !== "solution") return undefined;
+  const startedAtMs = db.startedAtMs ?? Date.now();
+  const wallBudgetSecs = db.config.wallBudgetSecs ?? 3600;
+  const deadlineAtMs = db.deadlineAtMs ?? startedAtMs + wallBudgetSecs * 1000;
+  const elapsedWallSecs = Math.max(0, (Date.now() - startedAtMs) / 1000);
+  const remainingWallSecs = Math.max(0, (deadlineAtMs - Date.now()) / 1000);
+
+  const pool = new SolutionPool({
+    runDir: db.runDir,
+    problem: db.problem,
+    poolSize: db.config.poolSize,
+    inboxDir: getFoundryDaemonPaths(db.runDir).inboxDir,
+  });
+  const bestSol = pool.bestSolution();
+  const bestDiag = bestSol ? await runCustomDiagnoseTool(db, bestSol.filePath) : "";
+  const daemonSt = readJsonIfExists<FoundryDaemonStatus>(getFoundryDaemonPaths(db.runDir).statusPath);
+
+  return {
+    poolSummary: pool.formatSummary(elapsedWallSecs, 8),
+    bestSolutionPath: bestSol?.filePath,
+    bestObjective: bestSol?.objective ?? null,
+    bestSolutionDiag: bestDiag,
+    foundryStats: daemonSt?.statsForPrompt || "",
+    remainingWallSecs,
+    totalWallSecs: wallBudgetSecs,
+    cores: db.config.cores,
+  };
+}
+
+/** 面向外部编排器的独立常驻多核解池工厂守护进程（唯一主写者，负责 inbox 消费、热注册、动态调核与冲刺收尾） */
+export async function runFoundryDaemon(
+  db: IslandDB,
+  timeoutScale = 1.0,
+  log: (msg: string) => void = console.error,
+): Promise<FoundrySummary> {
+  const wallBudgetSecs = db.config.wallBudgetSecs ?? 3600;
+  const cores = Math.max(1, db.config.cores);
+  const sched = computeStageSchedule(wallBudgetSecs, db.config.sprintRatio, timeoutScale);
+  const startedAtMs = db.startedAtMs ?? Date.now();
+  const deadlineAtMs = db.deadlineAtMs ?? startedAtMs + wallBudgetSecs * 1000;
+  const reserveCores = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
+  const bgCores = Math.max(1, cores - reserveCores);
+
+  const { foundryDir, inboxDir, cmdPath, statusPath } = getFoundryDaemonPaths(db.runDir);
+  ensureDir(foundryDir);
+  ensureDir(inboxDir);
+
+  const pool = new SolutionPool({
+    runDir: db.runDir,
+    problem: db.problem,
+    poolSize: db.config.poolSize,
+  });
+  const foundry = new SolutionFoundry({
+    problem: db.problem,
+    pool,
+    workDir: foundryDir,
+    startedAtMs,
+    deadlineAtMs,
+    maxCores: cores,
+    initialTargetCores: bgCores,
+    bgWorkUnitSecs: sched.foundryBgWorkSecs,
+    bgLongWorkUnitSecs: sched.foundryBgLongWorkSecs,
+    sprintWorkUnitSecs: sched.foundrySprintWorkSecs,
+    sprintLongWorkUnitSecs: sched.foundrySprintLongWorkSecs,
+    log,
+  });
+
+  const registeredStreamed = new Set<string>();
+  const registeredDbSig = new Map<string, string>();
+  let lastSyncDbSeq = -1;
+  let lastTargetCores = bgCores;
+  let lastSprintMode = false;
+  let stopRequested = false;
+
+  const onSig = () => {
+    stopRequested = true;
+  };
+  process.on("SIGINT", onSig);
+  process.on("SIGTERM", onSig);
+
+  const syncFromDiskDb = async () => {
+    try {
+      const freshDb = IslandDB.load(db.runDir, db.problem);
+      const validIds = new Set<string>();
+      for (const ind of freshDb.validIndividuals().slice(0, 16)) {
+        validIds.add(ind.id);
+        const spec = freshDb.specs.find((s) => s.idx === ind.islandIdx);
+        const role = mapIslandModeToFoundryRole(spec?.mode);
+        const sig = `${ind.codePath}|${role}|${ind.metrics.stagnant_fraction ?? ""}|${ind.warmDelta ?? ""}`;
+        if (registeredDbSig.get(ind.id) === sig) continue;
+        const ok = await foundry.registerAlgorithm({
+          id: ind.id,
+          name: ind.algorithmName || ind.islandSlug,
+          codePath: ind.codePath,
+          role,
+          evalStagnationRate: ind.metrics.stagnant_fraction,
+          evalWarmDelta: ind.warmDelta ?? null,
+        });
+        if (ok) {
+          registeredDbSig.set(ind.id, sig);
+          if (!foundry.isRunning) await foundry.start();
+        }
+      }
+      // 剔除流式注入后未通过官方验证的算法
+      for (const sid of Array.from(registeredStreamed)) {
+        const ind = freshDb.individuals[sid];
+        if (ind && !ind.valid && (ind.error || ind.evalJsonPath)) {
+          foundry.unregisterAlgorithm(sid);
+          registeredStreamed.delete(sid);
+        }
+      }
+    } catch {
+      // 忽略瞬时 state.json 读取异常
+    }
+  };
+
+  const writeStatus = (alive: boolean) => {
+    const summary = foundry.getSummary();
+    writeJsonAtomic(statusPath, {
+      pid: process.pid,
+      alive,
+      updatedAtMs: Date.now(),
+      algorithmCount: foundry.algorithmCount,
+      statsForPrompt: foundry.formatStatsForPrompt(),
+      summary,
+    } satisfies FoundryDaemonStatus);
+  };
+
+  log(
+    `[Foundry Daemon] 已就绪（pid=${process.pid} | cores=${cores}，后台=${bgCores} 核 | 总预算=${formatDurationSecs(wallBudgetSecs)}）`,
+  );
+
+  let lastHeartbeatMs = Date.now();
+  try {
+    await syncFromDiskDb();
+    writeStatus(true);
+
+    while (!stopRequested && foundry.remainingWallSecs() > 1) {
+      pool.drainInbox(inboxDir);
+      const cmd = readJsonIfExists<FoundryDaemonCommand>(cmdPath);
+      if (cmd) {
+        if (Array.isArray(cmd.streamedCandidates)) {
+          for (const sc of cmd.streamedCandidates) {
+            if (registeredStreamed.has(sc.id) || registeredDbSig.has(sc.id)) continue;
+            if (!fs.existsSync(sc.codePath)) continue;
+            const policyErr = checkCandidatePolicy(db.problem, sc.codePath, db.config.codeLineHardLimit, {
+              allowMultithread: db.config.allowMultithread,
+            });
+            if (policyErr !== null) continue;
+            const ok = await foundry.registerAlgorithm(sc);
+            if (ok) {
+              registeredStreamed.add(sc.id);
+              if (!foundry.isRunning) await foundry.start();
+            }
+          }
+        }
+        if (typeof cmd.syncDbSeq === "number" && cmd.syncDbSeq !== lastSyncDbSeq) {
+          lastSyncDbSeq = cmd.syncDbSeq;
+          await syncFromDiskDb();
+        }
+        const desiredCores =
+          typeof cmd.targetCores === "number" && cmd.targetCores >= 1
+            ? Math.min(cores, Math.round(cmd.targetCores))
+            : lastTargetCores;
+        const desiredSprint = Boolean(cmd.sprintMode);
+        if (desiredCores !== lastTargetCores || desiredSprint !== lastSprintMode) {
+          lastTargetCores = desiredCores;
+          lastSprintMode = desiredSprint;
+          if (!foundry.isRunning && foundry.algorithmCount > 0) {
+            await foundry.start();
+          }
+          foundry.setTargetCores(desiredCores, desiredSprint);
+        }
+        if (cmd.stop) {
+          stopRequested = true;
+          break;
+        }
+      }
+
+      writeStatus(true);
+
+      if (Date.now() - lastHeartbeatMs >= 60_000 && foundry.isRunning) {
+        lastHeartbeatMs = Date.now();
+        const s = foundry.getSummary();
+        log(
+          `  [Foundry 心跳${lastSprintMode ? "/全核冲刺" : ""}] 已过 ${formatDurationSecs((Date.now() - startedAtMs) / 1000)} / 剩余 ${formatDurationSecs(foundry.remainingWallSecs())} | 历史最优=${pool.bestObjective ?? "-"} | 在池=${pool.size} | 累计求解=${s.totalWorkersRuns} 次 (CPU=${formatDurationSecs(s.totalCpuSecs)})`,
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } finally {
+    process.off("SIGINT", onSig);
+    process.off("SIGTERM", onSig);
+  }
+
+  pool.drainInbox(inboxDir);
+  const summary = await foundry.stopAndWait(true);
+  pool.drainInbox(inboxDir);
+
+  const bestSol = pool.bestSolution();
+  if (bestSol && fs.existsSync(pool.championArtifactPath)) {
+    const check = await scoreSolutionFile(db.problem, pool.championArtifactPath);
+    log(
+      `[最终独立验算] ${pool.championArtifactPath} -> valid=${check.valid}, objective=${check.objective ?? "-"}`,
+    );
+  }
+
+  try {
+    const finalDb = IslandDB.load(db.runDir, db.problem);
+    finalDb.foundrySummary = summary;
+    finalDb.runCompleted = true;
+    if (!finalDb.stopReason) {
+      finalDb.stopReason = `已完整执行总墙钟预算（${formatDurationSecs(wallBudgetSecs)}）并完成全核冲刺收尾`;
+    }
+    finalDb.syncChampionFiles(finalDb.config.syncBestToTarget);
+    finalDb.save();
+    finalDb.writeMarkdownReport();
+  } catch {
+    // 忽略状态写回异常
+  }
+
+  writeStatus(false);
+  return summary;
 }

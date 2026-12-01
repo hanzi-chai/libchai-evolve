@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { IslandDB } from "./archive.ts";
 import { checkCandidatePolicy, renderVerifierCommand } from "./problem.ts";
+import type { SolutionPool } from "./solution-pool.ts";
 import type { EvalReport, Individual, ProblemConfig } from "./types.ts";
 import {
   ensureDir,
@@ -34,12 +35,41 @@ export async function runOfficialVerifier(opts: {
   seeds: string;
   jsonOut: string;
   artifactOut: string | null;
+  collectAllArtifactsDir?: string | null;
+  initSolutionPath?: string | null;
+  warmEvalInitPath?: string | null;
+  warmEvalBaseObjective?: number | null;
+  warmEvalMatePath?: string | null;
+  warmEvalPoolDir?: string | null;
+  seedConcurrency?: number;
+  allowMultithread?: boolean;
   frameworkHardLineLimit?: number;
+  signal?: AbortSignal;
   sem: Semaphore;
 }): Promise<{ report: EvalReport; summary: string }> {
-  const { problem, candidatePath, budget, seeds, jsonOut, artifactOut, frameworkHardLineLimit, sem } = opts;
+  const {
+    problem,
+    candidatePath,
+    budget,
+    seeds,
+    jsonOut,
+    artifactOut,
+    collectAllArtifactsDir,
+    initSolutionPath,
+    warmEvalInitPath,
+    warmEvalBaseObjective,
+    warmEvalMatePath,
+    warmEvalPoolDir,
+    seedConcurrency,
+    allowMultithread,
+    frameworkHardLineLimit,
+    signal,
+    sem,
+  } = opts;
 
-  const policyErr = checkCandidatePolicy(problem, candidatePath, frameworkHardLineLimit);
+  const policyErr = checkCandidatePolicy(problem, candidatePath, frameworkHardLineLimit, {
+    allowMultithread,
+  });
   if (policyErr !== null) {
     const errReport: EvalReport = { valid: false, stage: "policy", error: policyErr };
     writeJsonAtomic(jsonOut, errReport);
@@ -65,8 +95,17 @@ export async function runOfficialVerifier(opts: {
         timeBudget: budget,
         seeds: parseSeedList(seeds),
         threads: 1,
+        seedConcurrency,
+        initSolutionPath,
+        warmEvalInitPath,
+        warmEvalBaseObjective,
+        warmEvalMatePath,
+        warmEvalPoolDir,
         saveArtifactTo: artifactOut,
+        collectAllArtifactsDir,
         checkPolicy: false,
+        allowMultithread,
+        signal,
       }),
     );
     writeJsonAtomic(jsonOut, report);
@@ -154,13 +193,18 @@ export async function evaluateBatchCascade(opts: {
   candidates: Individual[];
   baselineStage1Val: number | null;
   log: (msg: string) => void;
+  pool?: SolutionPool;
+  startedAtMs?: number;
+  seedConcurrency?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { db, candidates, baselineStage1Val, log } = opts;
+  const { db, candidates, baselineStage1Val, log, pool, startedAtMs, seedConcurrency, signal } = opts;
   const problem = db.problem;
   const cfg = db.config;
   const useStage1 = cfg.evalStage1Budget > 0 && cfg.evalStage1Budget < cfg.evalFullBudget;
   const sem = new Semaphore(cfg.maxEvalConcurrency);
   const problemResultsDir = path.join(RESULTS_DIR, problem.name);
+  const elapsedSecs = () => (startedAtMs ? Math.max(0, (Date.now() - startedAtMs) / 1000) : 0);
 
   let survivors: Individual[] = [];
 
@@ -179,7 +223,10 @@ export async function evaluateBatchCascade(opts: {
           seeds: problem.verifier.stage1Seeds,
           jsonOut: s1Json,
           artifactOut: null,
+          seedConcurrency,
+          allowMultithread: cfg.allowMultithread,
           frameworkHardLineLimit: cfg.codeLineHardLimit,
+          signal,
           sem,
         });
         return { ind, report, summary, s1Json };
@@ -239,6 +286,9 @@ export async function evaluateBatchCascade(opts: {
       const artOut = problem.verifier.artifactFilename
         ? path.join(cdir, problem.verifier.artifactFilename)
         : null;
+      const collectDir = pool ? path.join(cdir, "eval_artifacts") : null;
+      const curChampion = cfg.goal === "solution" && pool ? pool.bestSolution() : null;
+      const curMate = curChampion && pool ? pool.sampleDistinctMate(curChampion.id) : null;
       const { report, summary } = await runOfficialVerifier({
         problem,
         candidatePath: ind.codePath,
@@ -246,9 +296,40 @@ export async function evaluateBatchCascade(opts: {
         seeds: cfg.evalSeeds,
         jsonOut: fullJson,
         artifactOut: artOut,
+        collectAllArtifactsDir: collectDir,
+        warmEvalInitPath: curChampion?.filePath ?? null,
+        warmEvalBaseObjective: curChampion?.objective ?? null,
+        warmEvalMatePath: curMate?.filePath ?? null,
+        warmEvalPoolDir: curChampion && pool ? pool.activePoolDir : null,
+        seedConcurrency: curChampion ? Math.max(3, seedConcurrency ?? 1) : seedConcurrency,
+        allowMultithread: cfg.allowMultithread,
         frameworkHardLineLimit: cfg.codeLineHardLimit,
+        signal,
         sem,
       });
+
+      // 将评测期间产出的全部有效解（含同步热启动解）实时吸收进解池
+      if (pool && report.valid && Array.isArray(report.collected_artifacts)) {
+        for (const art of report.collected_artifacts) {
+          const adm = pool.admit({
+            solutionPath: art.path,
+            objective: art.objective,
+            metrics: art.metrics ?? {},
+            sourceAlgorithmId: ind.id,
+            sourceAlgorithmName: ind.algorithmName || ind.islandSlug,
+            sourceMode: art.warmStart ? "warm" : "eval",
+            parentSolutionId: art.warmStart ? curChampion?.id : undefined,
+            seed: art.seed,
+            elapsedWallSecs: elapsedSecs(),
+          });
+          if (adm.isNewBest) {
+            log(
+              `  ★ [验证阶段刷新全局最优解!] ${adm.previousBestObjective ?? "-"} -> ${art.objective}（来源=${ind.id}, mode=${art.warmStart ? "warm" : "eval"}, seed=${art.seed}）`,
+            );
+          }
+        }
+      }
+
       const customDiag = report.valid ? await runCustomDiagnoseTool(db, artOut) : "";
       if (customDiag) {
         fs.writeFileSync(path.join(cdir, "custom_diagnose.txt"), `${customDiag}\n`, "utf-8");

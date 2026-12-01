@@ -16,9 +16,10 @@
    - **阶段 0A（Scout Agent）**：面对全新输入方案，自动编写分析脚本侦察组合数学结构、沉淀活体研究笔记 `knowledge/insights.md`、编写只读自建诊断工具 `tools/diagnose.ts`（与官方 `score.ts` 严格物理隔离），并规划正交初始岛屿与待探索假说队列（`hypotheses_backlog`）；
    - **阶段 0B（Bootstrap Agent）**：无预置基线时，从零写出干净可验证的初始单核 Rust 求解器；
    - **每代 Meta-Director 元反思**：站在全局视角审计配对多种子进步、3 维帕累托前沿（主目标 × 代码紧凑度 × 跨种子极差）与新颖度，动态更新 `insights.md`、`tools/diagnose.ts`、`shared/` 共享内核参考以及 `islands.json`（深化 / 指派瘦身消融 / 淘汰换血）。
-3. **自适应代数与固定代数双模式**：
-   - 支持用户显式指定固定代数（`--mode fixed -g N`）；
-   - 支持自适应模式（`--mode adaptive`，默认）：当连续停滞时先触发**强制范式换血 + 瘦身消融**，若换血后依然无统计显著进展且新颖度耗尽，则自动收敛转入最终双路融合（正交综合 + 极简消融重铸）。
+3. **双终极目标统一复用（`--goal algorithm` & `--goal solution`）**：
+   - **`--goal algorithm`（冷启动算法探索，默认）**：在固定单次时间与单核资源下公平评测冷启动求解算法，支持固定代数（`--mode fixed -g N`）与自适应模式（`--mode adaptive`，停滞时自动触发强制范式换血 + 瘦身消融，穷尽后转入最终双路融合）。
+   - **`--goal solution`（限定总资源寻找极致最优解）**：给定总 CPU 核数（`--cores`）与总墙钟时间预算（`--wall-budget`，如 `1h` / `24h`），启用**双轨共演化引擎**——前台多岛持续演化新算法与针对当前最优解残余瓶颈的深水破壁精修器（支持 `--init` 热启动）；后台进程级多核求解工厂（`SolutionFoundry`）在多样化精英解池（`SolutionPool`）上全程无缝刷解、零 CPU 空转，并在最后冲刺窗口拉满全部核心直到预算耗尽。
+   - **独立多核求解（`solve` 子命令）**：可直接导入已有演化运行目录或任意候选算法集合，不调用 Agent，纯多核解池协同求解。
 4. **跨 Agent 即插即用**：通过 [agents.json](./agents.json) 统一调度 **Claude Code (`claude`)**、**OpenAI Codex (`codex`)**、**DeepSeek Harness (`dsh`)**、**Antigravity (`run_workflow`)** 或自定义 CLI Agent，支持异构混跑与跨 Agent 断点续跑。
 
 ---
@@ -34,14 +35,16 @@ libchai-evolve/
 │   ├── types.ts                      # 核心类型（极简 ProblemConfig、GenerationAudit、HypothesisItem 等）
 │   ├── problem.ts                    # 极简问题加载器、行数硬上限与合规策略、默认 MAP-Elites 轴
 │   ├── ime-diagnostics.ts            # 可复用输入法基础诊断原语（任意码长选重、手感、遥测）
-│   ├── rust-runner.ts                # 通用单文件 Rust 求解器隔离直编、异步严格单核执行与外部墙钟超时
-│   ├── verifier.ts                   # 框架级算法验证引擎（编译运行 -> 调用问题 score.ts -> 多种子聚合）
-│   ├── archive.ts                    # 持久化 IslandDB（state.json/islands.json）、3D 帕累托与配对显著性检验
-│   ├── prompts.ts                    # 5 类方案无关提示词（Scout / Bootstrap / Island / Meta-Director / Synthesis）
-│   ├── evaluator.ts                  # 官方级联验证器 + 自建 tools/diagnose.ts 隔离执行器
-│   ├── backends.ts                   # Claude Code / Codex / DSH / Custom CLI 后端
-│   ├── engine.ts                     # Meta-Evolve 状态机主循环与步进 step 协议
-│   └── cli.ts                        # 命令行入口（含 verify / score / run / report / step 等子命令）
+│   ├── rust-runner.ts                # 通用单文件 Rust 求解器隔离直编、异步执行、可选 --init 热启动与超时强杀
+│   ├── verifier.ts                   # 框架级算法验证引擎（编译运行 -> 调用问题 score.ts -> 多种子并行聚合）
+│   ├── solution-pool.ts              # 方案无关的多样化精英解池（确定性拥挤替换 + 官方验算 + 墙钟收敛轨迹）
+│   ├── solution-foundry.ts           # 进程级多核协同解池求解工厂（UCB 组合调度 + 冷/热混合 + 全核冲刺）
+│   ├── archive.ts                    # 持久化 IslandDB（state.json/islands.json）、3D 帕累托与双目标报告
+│   ├── prompts.ts                    # 方案无关双目标提示词（Scout / Bootstrap / Island / Breaker / Meta / Synthesis）
+│   ├── evaluator.ts                  # 官方级联验证器 + 解池自动吸收 + 自建 tools/diagnose.ts 隔离执行器
+│   ├── backends.ts                   # Claude Code / Codex / DSH / Custom CLI 后端（含 Windows/DSH 稳健适配）
+│   ├── engine.ts                     # Meta-Evolve 双目标主循环（算法演化 / 双轨极限求解 / 独立多核 solve）
+│   └── cli.ts                        # 命令行入口（含 verify / score / run / solve / report / step 等子命令）
 ├── antigravity/
 │   └── workflow.py                   # 极薄 Antigravity `run_workflow` 桥接脚本（全仓库唯一 Python 文件）
 ├── problems/
@@ -62,32 +65,33 @@ bun src/cli.ts list-agents
 bun src/cli.ts verify nile --algorithm <path/to/solver.rs> --time-budget 10 --seeds 101,202
 bun src/cli.ts score nile <path/to/mapping.txt>
 
-# 自适应零基线演化（由 Scout 自主侦察、Bootstrap 冷启动、Meta-Director 动态换血与自适应收敛）
-bun src/cli.ts run -p nile --mode adaptive --islands 4 --min-generations 3 --max-generations 7 --agent claude
+# 目标 1：冷启动单核算法公平演化（默认 --goal algorithm）
+bun src/cli.ts run -p nile --goal algorithm --mode adaptive --islands 4 --min-generations 3 --max-generations 7 --agent claude
 
-# 固定代数演化
-bun src/cli.ts run -p nile --mode fixed --islands 4 --generations 4 --agent codex
+# 目标 2：限定总算力（如 16 核 × 1 小时）从零双轨共演化寻找极致最优解
+bun src/cli.ts run -p nile --goal solution --cores 16 --wall-budget 1h --islands 4 --agent dsh
+
+# 独立多核解池协同求解（复用已有演化运行的精英算法组合，不消耗 Agent token）
+bun src/cli.ts solve nile --from-run results/nile/<run_name> --cores 16 --wall-budget 1h
+
+# 固定代数算法演化
+bun src/cli.ts run -p nile --goal algorithm --mode fixed --islands 4 --generations 4 --agent codex
 
 # 跨 Agent 断点续跑 / 查看演化报告
 bun src/cli.ts run -p nile --agent dsh --resume results/nile/<run_name>
 bun src/cli.ts report results/nile/<run_name>
 ```
 
-在 Antigravity 中通过 `run_workflow` 运行 `antigravity/workflow.py`（完整支持在独立 git worktree 中以 `Cwd` 运行）：
+在 Antigravity 中通过 `run_workflow` 运行 `antigravity/workflow.py`（完整支持 `.clock/` 实时倒计时、阶段限时保护、双目标 `--goal algorithm / solution` 与独立 git worktree）：
 
 ```json
 {
   "problem": "nile",
+  "goal": "solution",
+  "wall_budget": "1h",
+  "cores": 16,
   "mode": "adaptive",
   "num_islands": 4,
-  "min_generations": 3,
-  "max_generations": 7,
-  "refresh_patience": 2,
-  "stop_patience": 2,
-  "max_refreshes": 1,
-  "eval_full_budget": 60.0,
-  "eval_seeds": "101,202,303,404",
-  "max_eval_concurrency": 4,
   "model": "inherit"
 }
 ```

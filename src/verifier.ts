@@ -11,8 +11,9 @@ import { pathToFileURL } from "node:url";
 import { summarizeTelemetry } from "./ime-diagnostics.ts";
 import { checkCandidatePolicy, isObjectiveBetter } from "./problem.ts";
 import { compileRustSolver, runRustSolverSeed, type SolverMeta } from "./rust-runner.ts";
+import { computeSolutionFileDistance } from "./solution-pool.ts";
 import type { EvalReport, ProblemConfig, ProblemScorerModule, SolutionScoreResult } from "./types.ts";
-import { formatMetricValue } from "./utils.ts";
+import { formatMetricValue, Semaphore } from "./utils.ts";
 
 function roundTo(val: number, digits: number): number {
   const f = 10 ** digits;
@@ -142,22 +143,55 @@ export function formatVerificationSummary(problem: ProblemConfig, report: EvalRe
     | {
         moves_per_sec?: number;
         moves_evaluated?: number;
+        iters_per_sec?: number;
+        moves_per_iter?: number;
+        telemetry_warning?: string;
         solve_elapsed_secs?: number;
         last_improvement_secs?: number;
         stagnant_fraction?: number;
       }
     | undefined;
   if (tel) {
+    const nsPerMove = tel.moves_per_sec && tel.moves_per_sec > 0 ? Math.round(1e9 / tel.moves_per_sec) : 0;
+    const iterPart =
+      tel.iters_per_sec && tel.iters_per_sec > 0
+        ? ` | 外层迭代=${Math.round(tel.iters_per_sec).toLocaleString("en-US")} iters/s (moves/iter=${tel.moves_per_iter ?? 0}x)`
+        : "";
     lines.push(
-      `求解遥测（最优种子）: ${Math.round(tel.moves_per_sec ?? 0).toLocaleString("en-US")} moves/s (${(tel.moves_evaluated ?? 0).toLocaleString("en-US")} 步 / ${tel.solve_elapsed_secs ?? 0}s) | 末次改进=${tel.last_improvement_secs ?? 0}s（停滞率=${((tel.stagnant_fraction ?? 0) * 100).toFixed(1)}%）`,
+      `求解遥测（最优种子）: ${Math.round(tel.moves_per_sec ?? 0).toLocaleString("en-US")} moves/s${nsPerMove > 0 ? ` (~${nsPerMove}ns/步)` : ""}${iterPart} (${(tel.moves_evaluated ?? 0).toLocaleString("en-US")} 步 / ${tel.solve_elapsed_secs ?? 0}s) | 末次改进=${tel.last_improvement_secs ?? 0}s（停滞率=${((tel.stagnant_fraction ?? 0) * 100).toFixed(1)}%）`,
     );
+    if (tel.telemetry_warning || report.telemetry_warning) {
+      lines.push(`⚠️ 遥测口径提醒: ${tel.telemetry_warning ?? report.telemetry_warning}`);
+    }
+  }
+
+  if (typeof report.warm_start_objective === "number" && Number.isFinite(report.warm_start_objective)) {
+    const base = report.warm_base_objective;
+    const delta = report.warm_delta;
+    const deltaStr =
+      typeof delta === "number" && Number.isFinite(delta)
+        ? `相对起点 Δ=${delta >= 0 ? "+" : ""}${delta}`
+        : "";
+    const dist = report.warm_distance;
+    let distStr = "";
+    if (typeof dist === "number" && Number.isFinite(dist)) {
+      const pct = (dist * 100).toFixed(1);
+      const stateTag =
+        delta !== undefined && delta < 0 ? "破壁改进" : dist <= 0.0001 ? "原地冻结/未改动" : "等值漂移";
+      distStr = `，结构位移=${pct}% [${stateTag}]`;
+    }
+    lines.push(
+      `热启动验证${typeof base === "number" ? `（起点=${base}）` : ""}: 目标=${report.warm_start_objective}${deltaStr || distStr ? `（${deltaStr}${distStr}）` : ""}`,
+    );
+  } else if (report.warm_supported === false) {
+    lines.push("热启动验证: 未兼容 --init 热启动协议");
   }
 
   return lines.join("\n");
 }
 
 /**
- * 框架级统一验证入口：编译候选算法、按多种子单核运行、调用问题纯评分器独立验算并汇总报告。
+ * 框架级统一验证入口：编译候选算法、按多种子运行（支持可选并行、热启动与同步附加热启动评测）、调用问题纯评分器独立验算并汇总报告。
  */
 export async function verifyCandidate(opts: {
   problem: ProblemConfig;
@@ -165,17 +199,37 @@ export async function verifyCandidate(opts: {
   timeBudget: number;
   seeds: number[];
   threads?: number;
+  seedConcurrency?: number;
+  initSolutionPath?: string | null;
+  /** solution 模式可选：在冷启动多种子之外，并行加跑一个以当前全局最优解为起点的热启动种子以实测破壁能力 */
+  warmEvalInitPath?: string | null;
+  warmEvalBaseObjective?: number | null;
+  warmEvalMatePath?: string | null;
+  warmEvalPoolDir?: string | null;
+  warmEvalSeed?: number;
   saveArtifactTo?: string | null;
+  collectAllArtifactsDir?: string | null;
   checkPolicy?: boolean;
+  allowMultithread?: boolean;
   frameworkHardLineLimit?: number;
+  signal?: AbortSignal;
 }): Promise<EvalReport> {
-  const { problem, candidatePath, timeBudget, saveArtifactTo } = opts;
+  const { problem, candidatePath, timeBudget, saveArtifactTo, collectAllArtifactsDir } = opts;
   const threads = opts.threads ?? 1;
   const seeds = opts.seeds.length > 0 ? opts.seeds : [101];
   const resolvedCandidate = path.resolve(candidatePath);
+  const resolvedInit = opts.initSolutionPath ? path.resolve(opts.initSolutionPath) : undefined;
+  const resolvedWarmEvalInit =
+    !resolvedInit && opts.warmEvalInitPath && fs.existsSync(opts.warmEvalInitPath)
+      ? path.resolve(opts.warmEvalInitPath)
+      : undefined;
+  const totalTasks = seeds.length + (resolvedWarmEvalInit ? 1 : 0);
+  const seedConcurrency = Math.max(1, Math.min(totalTasks, opts.seedConcurrency ?? 1));
 
   if (opts.checkPolicy !== false) {
-    const policyErr = checkCandidatePolicy(problem, resolvedCandidate, opts.frameworkHardLineLimit);
+    const policyErr = checkCandidatePolicy(problem, resolvedCandidate, opts.frameworkHardLineLimit, {
+      allowMultithread: opts.allowMultithread,
+    });
     if (policyErr !== null) {
       const rep: EvalReport = { valid: false, stage: "policy", error: policyErr };
       rep.summary = formatVerificationSummary(problem, rep);
@@ -222,6 +276,7 @@ export async function verifyCandidate(opts: {
       candidatePath: resolvedCandidate,
       workDir,
       binaryName: solver.binaryName,
+      signal: opts.signal,
     });
     if (!compiled.ok || !compiled.binPath) {
       const rep: EvalReport = {
@@ -243,8 +298,11 @@ export async function verifyCandidate(opts: {
       telemetry?: {
         solve_elapsed_secs: number;
         iterations: number;
+        iters_per_sec: number;
         moves_evaluated: number;
         moves_per_sec: number;
+        moves_per_iter: number;
+        telemetry_warning?: string;
         last_improvement_secs: number;
         stagnant_fraction: number;
         trajectory_sample: Array<[number, number]>;
@@ -252,64 +310,50 @@ export async function verifyCandidate(opts: {
       _artifact_path: string;
     }
 
-    const runs: SeedEvalRecord[] = [];
-    const seedScores: Record<string, number> = {};
+    type SeedOutcome = { ok: true; record: SeedEvalRecord } | { ok: false; stage: string; error: string };
 
-    for (const seed of seeds) {
+    const seedSem = new Semaphore(seedConcurrency);
+    const binPath = compiled.binPath;
+
+    const runOneSeed = async (
+      seed: number,
+      warmInit?: string,
+      matePath?: string,
+      poolDir?: string,
+    ): Promise<SeedOutcome> => {
       const run = await runRustSolverSeed({
-        binPath: compiled.binPath,
+        binPath,
         dataDir: solver.dataDir,
         timeBudget,
         seed,
         threads,
         workDir,
-        outputFilename: `solution_seed_${seed}.txt`,
+        outputFilename: warmInit ? `solution_warm_seed_${seed}.txt` : `solution_seed_${seed}.txt`,
+        initSolutionPath: warmInit,
+        initMatePath: matePath,
+        initDirPath: poolDir,
         extraArgs: solver.extraArgs,
+        signal: opts.signal,
       });
       if (!run.ok) {
-        const rep: EvalReport = {
-          valid: false,
-          stage: "run",
-          compile_secs: roundTo(compiled.compileSecs, 3),
-          error: run.error ?? "求解器运行失败",
-        };
-        rep.summary = formatVerificationSummary(problem, rep);
-        return rep;
+        return { ok: false, stage: "run", error: run.error ?? "求解器运行失败" };
       }
 
       const scored = await scorer.evaluateSolution(run.outputPath, data);
       if (!scored.valid) {
-        const rep: EvalReport = {
-          valid: false,
-          stage: "validate",
-          compile_secs: roundTo(compiled.compileSecs, 3),
-          error: scored.error ?? "解未通过官方约束核验",
-        };
-        rep.summary = formatVerificationSummary(problem, rep);
-        return rep;
+        return { ok: false, stage: "validate", error: scored.error ?? "解未通过官方约束核验" };
       }
-
       if (scored.objective === undefined || !Number.isFinite(scored.objective)) {
-        const rep: EvalReport = {
-          valid: false,
-          stage: "validate",
-          compile_secs: roundTo(compiled.compileSecs, 3),
-          error: "问题评分器未返回有效的数值目标 objective。",
-        };
-        rep.summary = formatVerificationSummary(problem, rep);
-        return rep;
+        return { ok: false, stage: "validate", error: "问题评分器未返回有效的数值目标 objective。" };
       }
 
       const reported = extractReportedObjective(run.meta, solver.reportedObjectiveField);
       if (reported !== undefined && Math.abs(reported - scored.objective) > solver.reportedTolerance) {
-        const rep: EvalReport = {
-          valid: false,
+        return {
+          ok: false,
           stage: "verify",
-          compile_secs: roundTo(compiled.compileSecs, 3),
           error: `自报值与独立验算不一致：求解器报告 ${reported}，官方验算为 ${scored.objective}（允许容差 ${solver.reportedTolerance}）。`,
         };
-        rep.summary = formatVerificationSummary(problem, rep);
-        return rep;
       }
 
       const normalizedMeta: SolverMeta | undefined = run.meta
@@ -322,26 +366,68 @@ export async function verifyCandidate(opts: {
           }
         : undefined;
       const tel = summarizeTelemetry(normalizedMeta);
-      seedScores[String(seed)] = scored.objective;
-      runs.push({
-        valid: true,
-        seed,
-        primary_metric: scored.objective,
-        wall_secs: roundTo(run.wallSecs, 4),
-        metrics: { ...(scored.metrics ?? {}) },
-        telemetry: tel
-          ? {
-              solve_elapsed_secs: tel.solveElapsedSecs,
-              iterations: tel.iterations,
-              moves_evaluated: tel.movesEvaluated,
-              moves_per_sec: tel.movesPerSec,
-              last_improvement_secs: tel.lastImprovementSecs,
-              stagnant_fraction: tel.stagnantFraction,
-              trajectory_sample: tel.trajectorySample,
-            }
-          : undefined,
-        _artifact_path: run.outputPath,
-      });
+      return {
+        ok: true,
+        record: {
+          valid: true,
+          seed,
+          primary_metric: scored.objective,
+          wall_secs: roundTo(run.wallSecs, 4),
+          metrics: { ...(scored.metrics ?? {}) },
+          telemetry: tel
+            ? {
+                solve_elapsed_secs: tel.solveElapsedSecs,
+                iterations: tel.iterations,
+                iters_per_sec: tel.itersPerSec,
+                moves_evaluated: tel.movesEvaluated,
+                moves_per_sec: tel.movesPerSec,
+                moves_per_iter: tel.movesPerIter,
+                telemetry_warning: tel.telemetryWarning,
+                last_improvement_secs: tel.lastImprovementSecs,
+                stagnant_fraction: tel.stagnantFraction,
+                trajectory_sample: tel.trajectorySample,
+              }
+            : undefined,
+          _artifact_path: run.outputPath,
+        },
+      };
+    };
+
+    // 检查源码是否声明 --init-mate / --init-dir（仅对支持的算法传入，避免非目标参数导致 CLI 报错）
+    const candSrcText = fs.existsSync(resolvedCandidate) ? fs.readFileSync(resolvedCandidate, "utf-8") : "";
+    const warmMateArg =
+      resolvedWarmEvalInit && opts.warmEvalMatePath && candSrcText.includes("--init-mate")
+        ? path.resolve(opts.warmEvalMatePath)
+        : undefined;
+    const warmPoolDirArg =
+      resolvedWarmEvalInit && opts.warmEvalPoolDir && candSrcText.includes("--init-dir")
+        ? path.resolve(opts.warmEvalPoolDir)
+        : undefined;
+    const warmEvalSeed = opts.warmEvalSeed ?? 303;
+
+    const coldPromises = seeds.map((seed) => seedSem.withPermit(() => runOneSeed(seed, resolvedInit)));
+    const warmPromise: Promise<SeedOutcome | null> = resolvedWarmEvalInit
+      ? seedSem.withPermit(() => runOneSeed(warmEvalSeed, resolvedWarmEvalInit, warmMateArg, warmPoolDirArg))
+      : Promise.resolve(null);
+
+    const [outcomes, warmOutcome] = await Promise.all([Promise.all(coldPromises), warmPromise]);
+
+    const firstFail = outcomes.find((o): o is Extract<SeedOutcome, { ok: false }> => !o.ok);
+    if (firstFail) {
+      const rep: EvalReport = {
+        valid: false,
+        stage: firstFail.stage,
+        compile_secs: roundTo(compiled.compileSecs, 3),
+        error: firstFail.error,
+      };
+      rep.summary = formatVerificationSummary(problem, rep);
+      return rep;
+    }
+
+    const runs: SeedEvalRecord[] = outcomes.map((o) => (o as Extract<SeedOutcome, { ok: true }>).record);
+    const seedScores: Record<string, number> = {};
+    for (const r of runs) {
+      seedScores[String(r.seed)] = r.primary_metric;
     }
 
     const dir = problem.objective.direction;
@@ -357,6 +443,61 @@ export async function verifyCandidate(opts: {
       fs.copyFileSync(bestRun._artifact_path, saveArtifactTo);
     }
 
+    const collectedArtifacts: NonNullable<EvalReport["collected_artifacts"]> = [];
+    if (collectAllArtifactsDir) {
+      fs.mkdirSync(collectAllArtifactsDir, { recursive: true });
+      for (const r of runs) {
+        if (!fs.existsSync(r._artifact_path)) continue;
+        const dest = path.join(
+          collectAllArtifactsDir,
+          `seed_${r.seed}_${resolvedInit ? "warm" : "cold"}.txt`,
+        );
+        fs.copyFileSync(r._artifact_path, dest);
+        collectedArtifacts.push({
+          seed: r.seed,
+          objective: r.primary_metric,
+          path: dest,
+          warmStart: Boolean(resolvedInit),
+          metrics: r.metrics,
+        });
+      }
+      if (warmOutcome?.ok && fs.existsSync(warmOutcome.record._artifact_path)) {
+        const wr = warmOutcome.record;
+        const dest = path.join(collectAllArtifactsDir, `seed_${wr.seed}_warm_eval.txt`);
+        fs.copyFileSync(wr._artifact_path, dest);
+        collectedArtifacts.push({
+          seed: wr.seed,
+          objective: wr.primary_metric,
+          path: dest,
+          warmStart: true,
+          metrics: wr.metrics,
+        });
+      }
+    }
+
+    let warmSupported: boolean | undefined;
+    let warmStartObjective: number | undefined = resolvedInit ? bestRun.primary_metric : undefined;
+    let warmBaseObjective: number | undefined;
+    let warmDelta: number | undefined;
+    let warmDistance: number | undefined;
+    if (resolvedWarmEvalInit) {
+      if (warmOutcome?.ok) {
+        warmSupported = true;
+        warmStartObjective = warmOutcome.record.primary_metric;
+        if (typeof opts.warmEvalBaseObjective === "number" && Number.isFinite(opts.warmEvalBaseObjective)) {
+          warmBaseObjective = opts.warmEvalBaseObjective;
+          warmDelta = roundTo(warmStartObjective - warmBaseObjective, 3);
+        }
+        const d = computeSolutionFileDistance(resolvedWarmEvalInit, warmOutcome.record._artifact_path);
+        if (d !== null) warmDistance = d;
+      } else {
+        warmSupported = false;
+      }
+    } else if (resolvedInit) {
+      const d = computeSolutionFileDistance(resolvedInit, bestRun._artifact_path);
+      if (d !== null) warmDistance = d;
+    }
+
     const cleanRuns: Array<Record<string, unknown>> = runs.map(({ _artifact_path: _omit, ...rest }) => ({
       ...rest.metrics,
       ...rest,
@@ -366,12 +507,15 @@ export async function verifyCandidate(opts: {
     const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
     const objectives = runs.map((r) => r.primary_metric);
     const movesPs = runs.map((r) => r.telemetry?.moves_per_sec ?? 0);
+    const itersPs = runs.map((r) => r.telemetry?.iters_per_sec ?? 0);
 
     const meanObjective = roundTo(mean(objectives), 3);
     const bestObjective = bestRun.primary_metric;
     const worstObjective = worstRun.primary_metric;
     const seedSpread = roundTo(Math.max(...objectives) - Math.min(...objectives), 3);
     const meanMovesPerSec = roundTo(mean(movesPs), 1);
+    const meanItersPerSec = roundTo(mean(itersPs), 1);
+    const telemetryWarning = runs.find((r) => r.telemetry?.telemetry_warning)?.telemetry?.telemetry_warning;
 
     const metrics: Record<string, number> = {
       ...bestRun.metrics,
@@ -380,7 +524,12 @@ export async function verifyCandidate(opts: {
       worst_objective: worstObjective,
       seed_spread: seedSpread,
       moves_per_sec: meanMovesPerSec,
+      ...(meanItersPerSec > 0 ? { iters_per_sec: meanItersPerSec } : {}),
+      ...(bestRun.telemetry?.moves_per_iter ? { moves_per_iter: bestRun.telemetry.moves_per_iter } : {}),
       stagnant_fraction: bestRun.telemetry?.stagnant_fraction ?? 0,
+      ...(warmStartObjective !== undefined ? { warm_objective: warmStartObjective } : {}),
+      ...(warmDelta !== undefined ? { warm_delta: warmDelta } : {}),
+      ...(warmDistance !== undefined ? { warm_distance: warmDistance } : {}),
     };
 
     // 按 problem.json 声明的主目标指标名写入对应聚合指标（若为 mean_<stem>，同步生成 best_<stem> / worst_<stem>）
@@ -406,6 +555,13 @@ export async function verifyCandidate(opts: {
       threads,
       seeds,
       seed_scores: seedScores,
+      warm_base_objective: warmBaseObjective,
+      warm_start_objective: warmStartObjective,
+      warm_delta: warmDelta,
+      warm_distance: warmDistance,
+      warm_supported: warmSupported,
+      telemetry_warning: telemetryWarning,
+      collected_artifacts: collectedArtifacts.length > 0 ? collectedArtifacts : undefined,
       compile_secs: roundTo(compiled.compileSecs, 3),
       compile_warnings: compiled.message,
       mean_objective: meanObjective,

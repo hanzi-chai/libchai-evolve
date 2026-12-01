@@ -14,19 +14,10 @@
       "timeoutSecs": 1800,
       "extraArgs": []
     },
-    "claude_sonnet": {
-      "type": "claude",
-      "binary": "claude",
-      "model": "sonnet",
-      "effort": "high",
-      "permissionMode": "bypassPermissions",
-      "timeoutSecs": 1800,
-      "extraArgs": []
-    },
     "codex": {
       "type": "codex",
       "binary": "codex",
-      "model": "",
+      "model": "gpt-6.1-sol",
       "sandbox": "workspace-write",
       "approveForMe": true,
       "timeoutSecs": 1800,
@@ -37,12 +28,7 @@
       "binary": "dsh",
       "profile": "headless",
       "timeoutSecs": 1800,
-      "extraArgs": [
-        "--permission-mode",
-        "danger-full-access",
-        "--approval-policy",
-        "never"
-      ]
+      "extraArgs": ["--permission-mode", "danger-full-access", "--approval-policy", "never"]
     },
     "custom_example": {
       "type": "custom",

@@ -1,6 +1,7 @@
-/** Pluggable Agent Backends: Claude Code, Codex, DSH, Custom CLI, and Antigravity. */
+/** 可插拔 Agent 后端：Claude Code、Codex、DSH、自定义 CLI 与 Antigravity。 */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentOutput, AgentPresetConfig, AgentsFileConfig, AgentTask } from "./types.ts";
@@ -21,8 +22,9 @@ export interface AgentBackend {
   readonly name: string;
   readonly backendType: AgentPresetConfig["type"];
   readonly needsInlineJsonInstructions: boolean;
+  readonly timeoutScale?: number;
   checkHealth(): { ok: boolean; message: string };
-  run(task: AgentTask): Promise<AgentOutput>;
+  run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput>;
 }
 
 export class ClaudeCodeBackend implements AgentBackend {
@@ -46,13 +48,14 @@ export class ClaudeCodeBackend implements AgentBackend {
     };
   }
 
-  async run(task: AgentTask): Promise<AgentOutput> {
+  async run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput> {
     const t0 = performance.now();
     ensureDir(task.workDir);
     fs.writeFileSync(task.promptPath, task.prompt, "utf-8");
 
+    const resolvedBin = whichBinary(this.cfg.binary || "claude") || this.cfg.binary || "claude";
     const cmd = [
-      this.cfg.binary || "claude",
+      resolvedBin,
       "-p",
       "--output-format",
       "json",
@@ -79,10 +82,23 @@ export class ClaudeCodeBackend implements AgentBackend {
       stdinText: task.prompt,
       env: expandEnvMap(this.cfg.env),
       timeoutSecs: this.cfg.timeoutSecs ?? 1800,
+      signal,
       stdoutLogPath: stdoutLog,
       stderrLogPath: stderrLog,
     });
     const elapsedSecs = (performance.now() - t0) / 1000;
+
+    if (res.aborted) {
+      return {
+        ok: false,
+        agentName: this.name,
+        data: {},
+        error: "Claude Code 任务因达到墙钟预算截止而取消",
+        elapsedSecs,
+        rawStdoutPath: stdoutLog,
+        rawStderrPath: stderrLog,
+      };
+    }
 
     if (res.timedOut) {
       return {
@@ -136,6 +152,24 @@ export class ClaudeCodeBackend implements AgentBackend {
   }
 }
 
+/** 将 JSON Schema 规范化为 OpenAI Structured Outputs（codex --output-schema）要求的严格子集 */
+function normalizeOpenAiStrictSchema(node: unknown): unknown {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(normalizeOpenAiStrictSchema);
+  const obj = { ...(node as Record<string, unknown>) };
+  if (obj.type === "object" && obj.properties && typeof obj.properties === "object") {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
+      props[k] = normalizeOpenAiStrictSchema(v);
+    }
+    obj.properties = props;
+    obj.required = Object.keys(props);
+    obj.additionalProperties = false;
+  }
+  if (obj.items) obj.items = normalizeOpenAiStrictSchema(obj.items);
+  return obj;
+}
+
 export class CodexBackend implements AgentBackend {
   readonly name: string;
   readonly backendType = "codex" as const;
@@ -157,15 +191,16 @@ export class CodexBackend implements AgentBackend {
     };
   }
 
-  async run(task: AgentTask): Promise<AgentOutput> {
+  async run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput> {
     const t0 = performance.now();
     ensureDir(task.workDir);
     fs.writeFileSync(task.promptPath, task.prompt, "utf-8");
     const schemaPath = path.join(task.workDir, "output_schema.json");
-    writeJsonAtomic(schemaPath, task.schema);
+    writeJsonAtomic(schemaPath, normalizeOpenAiStrictSchema(task.schema));
 
+    const resolvedBin = whichBinary(this.cfg.binary || "codex") || this.cfg.binary || "codex";
     const cmd = [
-      this.cfg.binary || "codex",
+      resolvedBin,
       "exec",
       "--ephemeral",
       "--skip-git-repo-check",
@@ -180,9 +215,14 @@ export class CodexBackend implements AgentBackend {
     if (this.cfg.profile) cmd.push("-p", this.cfg.profile);
     if (this.cfg.dangerouslyBypass) {
       cmd.push("--dangerously-bypass-approvals-and-sandbox");
-    } else {
-      if (this.cfg.sandbox) cmd.push("-s", this.cfg.sandbox);
-      if (this.cfg.approveForMe !== false) cmd.push("--approve-for-me");
+    } else if (
+      this.cfg.approveForMe !== false &&
+      (!this.cfg.sandbox || this.cfg.sandbox === "workspace-write")
+    ) {
+      // codex exec 的 --approve-for-me 已内置 workspace-write 沙箱，且与 -s 参数互斥
+      cmd.push("--approve-for-me");
+    } else if (this.cfg.sandbox) {
+      cmd.push("-s", this.cfg.sandbox);
     }
     if (this.cfg.extraArgs?.length) cmd.push(...this.cfg.extraArgs);
     cmd.push("-");
@@ -195,10 +235,23 @@ export class CodexBackend implements AgentBackend {
       stdinText: task.prompt,
       env: expandEnvMap(this.cfg.env),
       timeoutSecs: this.cfg.timeoutSecs ?? 1800,
+      signal,
       stdoutLogPath: stdoutLog,
       stderrLogPath: stderrLog,
     });
     const elapsedSecs = (performance.now() - t0) / 1000;
+
+    if (res.aborted) {
+      return {
+        ok: false,
+        agentName: this.name,
+        data: {},
+        error: "Codex 任务因达到墙钟预算截止而取消",
+        elapsedSecs,
+        rawStdoutPath: stdoutLog,
+        rawStderrPath: stderrLog,
+      };
+    }
 
     if (res.timedOut) {
       return {
@@ -243,6 +296,40 @@ export class CodexBackend implements AgentBackend {
   }
 }
 
+/** 从 ~/.dsh/.env 安全读取仅限 NO_PROXY 条目并合并到子进程环境（不读取任何密钥或凭据） */
+function mergeDshNoProxyEnv(env: NodeJS.ProcessEnv): void {
+  const dshEnvFile = path.join(os.homedir(), ".dsh", ".env");
+  if (!fs.existsSync(dshEnvFile)) return;
+  try {
+    const lines = fs.readFileSync(dshEnvFile, "utf-8").split(/\r?\n/);
+    const extraHosts: string[] = [];
+    for (const line of lines) {
+      const m = line.trim().match(/^(?:NO_PROXY|no_proxy)=(.+)$/);
+      if (m) {
+        for (const h of m[1].split(",")) {
+          const t = h.trim();
+          if (t) extraHosts.push(t);
+        }
+      }
+    }
+    if (extraHosts.length === 0) return;
+    const merged = new Set<string>();
+    for (const raw of [env.NO_PROXY, env.no_proxy]) {
+      if (!raw) continue;
+      for (const h of raw.split(",")) {
+        const t = h.trim();
+        if (t) merged.add(t);
+      }
+    }
+    for (const h of extraHosts) merged.add(h);
+    const val = Array.from(merged).join(",");
+    env.NO_PROXY = val;
+    env.no_proxy = val;
+  } catch {
+    // 忽略读取异常
+  }
+}
+
 export class DshBackend implements AgentBackend {
   readonly name: string;
   readonly backendType = "dsh" as const;
@@ -264,15 +351,52 @@ export class DshBackend implements AgentBackend {
     };
   }
 
-  async run(task: AgentTask): Promise<AgentOutput> {
+  async run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput> {
     const t0 = performance.now();
     ensureDir(task.workDir);
     fs.writeFileSync(task.promptPath, task.prompt, "utf-8");
 
-    const cmd = [this.cfg.binary || "dsh", "--profile", this.cfg.profile || "headless"];
-    for (const p of this.cfg.patches ?? []) cmd.push("--patch", p);
-    if (this.cfg.extraArgs?.length) cmd.push(...this.cfg.extraArgs);
-    cmd.push("-");
+    const profile = this.cfg.profile || "headless";
+    const env = expandEnvMap(this.cfg.env);
+    mergeDshNoProxyEnv(env);
+
+    const dshArgs: string[] = ["--profile", profile];
+    // headless 预设默认禁用本地 credentials 服务；若用户目录已有 .credentials.yaml，则仅在本次调用通过临时 patch 启用，不改写用户配置
+    const credFile = path.join(os.homedir(), ".dsh", ".credentials.yaml");
+    if (profile === "headless" && fs.existsSync(credFile)) {
+      const patchPath = path.join(task.workDir, "dsh_enable_credentials.yml");
+      fs.writeFileSync(patchPath, "- id: credentials\n  disabled: false\n", "utf-8");
+      dshArgs.push("--patch", patchPath);
+    }
+    for (const p of this.cfg.patches ?? []) dshArgs.push("--patch", p);
+    if (this.cfg.extraArgs?.length) dshArgs.push(...this.cfg.extraArgs);
+    dshArgs.push("-");
+
+    const resolvedBin = whichBinary(this.cfg.binary || "dsh") || this.cfg.binary || "dsh";
+    let cmd: string[] = [resolvedBin, ...dshArgs];
+
+    // Windows 下若命中 dsh.cmd，优先直接调用内置 Electron-as-Node 可执行文件，避免 cmd.exe 参数转义与子进程泄漏
+    if (process.platform === "win32" && resolvedBin.toLowerCase().endsWith("dsh.cmd")) {
+      const binDir = path.dirname(resolvedBin);
+      const electronExe = path.resolve(binDir, "..", "..", "..", "..", "DeepSeek Harness.exe");
+      const cliJs = path.resolve(
+        binDir,
+        "..",
+        "..",
+        "..",
+        "app.asar",
+        "dsh",
+        "node_modules",
+        "@deepseek-ai",
+        "dsh-desktop-host",
+        "lib",
+        "cli.js",
+      );
+      if (fs.existsSync(electronExe)) {
+        env.ELECTRON_RUN_AS_NODE = "1";
+        cmd = [electronExe, "--expose-internals", cliJs, ...dshArgs];
+      }
+    }
 
     const stdoutLog = path.join(task.workDir, "agent_stdout.log");
     const stderrLog = path.join(task.workDir, "agent_stderr.log");
@@ -280,18 +404,32 @@ export class DshBackend implements AgentBackend {
       cmd,
       cwd: task.cwd,
       stdinText: task.prompt,
-      env: expandEnvMap(this.cfg.env),
+      env,
       timeoutSecs: this.cfg.timeoutSecs ?? 1800,
+      signal,
       stdoutLogPath: stdoutLog,
       stderrLogPath: stderrLog,
     });
     const elapsedSecs = (performance.now() - t0) / 1000;
 
-    if (res.timedOut) {
+    if (res.aborted) {
+      const existing = readJsonIfExists(task.resultFile) ?? {};
       return {
         ok: false,
         agentName: this.name,
-        data: {},
+        data: existing,
+        error: "dsh 任务因达到墙钟预算截止而取消",
+        elapsedSecs,
+        rawStdoutPath: stdoutLog,
+        rawStderrPath: stderrLog,
+      };
+    }
+    if (res.timedOut) {
+      const existing = readJsonIfExists(task.resultFile) ?? {};
+      return {
+        ok: false,
+        agentName: this.name,
+        data: existing,
         error: `dsh timed out after ${this.cfg.timeoutSecs ?? 1800}s`,
         elapsedSecs,
         rawStdoutPath: stdoutLog,
@@ -345,7 +483,7 @@ export class CustomCommandBackend implements AgentBackend {
     return { ok: true, message: `custom command using ${resolved}` };
   }
 
-  async run(task: AgentTask): Promise<AgentOutput> {
+  async run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput> {
     const t0 = performance.now();
     ensureDir(task.workDir);
     fs.writeFileSync(task.promptPath, task.prompt, "utf-8");
@@ -372,10 +510,23 @@ export class CustomCommandBackend implements AgentBackend {
       stdinText: this.cfg.stdinPrompt ? task.prompt : undefined,
       env: expandEnvMap(this.cfg.env),
       timeoutSecs: this.cfg.timeoutSecs ?? 1800,
+      signal,
       stdoutLogPath: stdoutLog,
       stderrLogPath: stderrLog,
     });
     const elapsedSecs = (performance.now() - t0) / 1000;
+
+    if (res.aborted) {
+      return {
+        ok: false,
+        agentName: this.name,
+        data: {},
+        error: `Custom agent '${this.name}' 任务因达到墙钟预算截止而取消`,
+        elapsedSecs,
+        rawStdoutPath: stdoutLog,
+        rawStderrPath: stderrLog,
+      };
+    }
 
     if (res.timedOut) {
       return {
@@ -442,22 +593,32 @@ export class AntigravityBackend implements AgentBackend {
 }
 
 export function buildBackend(name: string, cfg: AgentPresetConfig): AgentBackend {
+  let backend: AgentBackend;
   switch (cfg.type) {
     case "claude":
-      return new ClaudeCodeBackend(name, cfg);
+      backend = new ClaudeCodeBackend(name, cfg);
+      break;
     case "codex":
-      return new CodexBackend(name, cfg);
+      backend = new CodexBackend(name, cfg);
+      break;
     case "dsh":
-      return new DshBackend(name, cfg);
+      backend = new DshBackend(name, cfg);
+      break;
     case "custom":
-      return new CustomCommandBackend(name, cfg);
+      backend = new CustomCommandBackend(name, cfg);
+      break;
     case "antigravity":
-      return new AntigravityBackend(name, cfg);
+      backend = new AntigravityBackend(name, cfg);
+      break;
     default:
       throw new Error(
         `Unsupported agent backend type '${String((cfg as { type?: unknown }).type)}' for preset '${name}'`,
       );
   }
+  if (typeof cfg.timeoutScale === "number" && cfg.timeoutScale > 0) {
+    Object.defineProperty(backend, "timeoutScale", { value: cfg.timeoutScale, enumerable: true });
+  }
+  return backend;
 }
 
 /** Helper for typed TypeScript agents config (`export default defineAgents({...})`). */
@@ -529,16 +690,36 @@ export class CLIBatchRunner {
     return this.registry.get(agentName).needsInlineJsonInstructions;
   }
 
-  async runBatch(tasks: AgentTask[]): Promise<AgentOutput[]> {
+  getTimeoutScale(agentName: string): number {
+    const b = this.registry.get(agentName) as AgentBackend & { timeoutScale?: number };
+    return typeof b.timeoutScale === "number" && b.timeoutScale > 0 ? b.timeoutScale : 1.0;
+  }
+
+  async runBatch(
+    tasks: AgentTask[],
+    signal?: AbortSignal,
+    onTaskDone?: (index: number, task: AgentTask, out: AgentOutput) => Promise<void> | void,
+  ): Promise<AgentOutput[]> {
     const sem = new Semaphore(this.maxConcurrency);
     return await Promise.all(
-      tasks.map((task) =>
+      tasks.map((task, index) =>
         sem.withPermit(async () => {
+          if (signal?.aborted) {
+            const cancelled: AgentOutput = {
+              ok: false,
+              agentName: task.agentName,
+              data: {},
+              error: "已达墙钟截止时间，跳过未启动任务",
+              elapsedSecs: 0,
+            };
+            await onTaskDone?.(index, task, cancelled);
+            return cancelled;
+          }
           const backend = this.registry.get(task.agentName);
           this.log(`  [AGENT START] ${task.taskId} via '${task.agentName}' (${task.role})`);
           let out: AgentOutput;
           try {
-            out = await backend.run(task);
+            out = await backend.run(task, signal);
           } catch (err) {
             out = {
               ok: false,
@@ -548,10 +729,11 @@ export class CLIBatchRunner {
               elapsedSecs: 0,
             };
           }
-          const status = out.ok ? "OK" : `ERR: ${out.error.slice(0, 100)}`;
+          const status = out.ok ? "OK" : `ERR: ${out.error.slice(0, 120)}`;
           this.log(
             `  [AGENT DONE]  ${task.taskId} (${task.agentName}) in ${out.elapsedSecs.toFixed(1)}s -> ${status}`,
           );
+          await onTaskDone?.(index, task, out);
           return out;
         }),
       ),

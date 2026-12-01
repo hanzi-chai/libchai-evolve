@@ -13,7 +13,7 @@
     ],
     "extraRules": [
       "**纯 std 严格单核单文件 Rust 程序**：候选文件为完整的 `solver.rs`（含 `fn main()`），禁止引入外部 crate，严禁使用 `std::thread`、`thread::spawn` 或 `thread::scope`。",
-      "**遵循统一 CLI 协议**：支持 `--data-dir <dir>`、`--time-budget <sec>`、`--seed <u64>`、`--threads <N>`、`--output <file>` 与可选 `--meta <json>`；按 UTF-8 输出全部动态字根映射（每行 `<动态字根>\\t<a-z>`，不重不漏且不含固定字根）。",
+      "**遵循统一 CLI 协议**：支持 `--data-dir <dir>`、`--time-budget <sec>`、`--seed <u64>`、`--threads <N>`、`--output <file>`，以及可选 `--meta <json>` 与 `--init <file>`（热启动初始解，格式与输出一致）；按 UTF-8 输出全部动态字根映射（每行 `<动态字根>\\t<a-z>`，不重不漏且不含固定字根）。",
       "**严格遵守外部墙钟预算**：确保整个进程（含加载数据、搜索与写出文件）在 `--time-budget` 给定秒数前结束（建议搜索阶段预留 0.15s 收尾），所有阶段调度必须随预算平滑缩放。",
       "**推荐写出诚实遥测（`--meta`）**：可选写出 JSON 包含 `elapsed_secs`、`reported_objective`（总选重数）、`iterations`、`moves_evaluated`、`trajectory`，确保零编译警告，注释尽量使用中文。"
     ]

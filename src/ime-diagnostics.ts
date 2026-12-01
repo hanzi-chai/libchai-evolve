@@ -85,8 +85,12 @@ export interface ErgonomicsDiagnostic {
 export interface TelemetryDiagnostic {
   solveElapsedSecs: number;
   iterations: number;
+  itersPerSec: number;
   movesEvaluated: number;
   movesPerSec: number;
+  movesPerIter: number;
+  /** 遥测口径异常自检告警（防止内层元素循环误计入 moves_evaluated 或仅计外层轮次误导 Meta-Director） */
+  telemetryWarning?: string;
   lastImprovementSecs: number;
   stagnantFraction: number;
   trajectorySample: Array<[number, number]>;
@@ -408,7 +412,7 @@ export function analyzeErgonomics(opts: {
   };
 }
 
-/** Extract standardized throughput & convergence stagnation telemetry from SolverMeta. */
+/** 从 SolverMeta 提取标准化的吞吐、外层迭代速率、停滞率及遥测口径异常自检。 */
 export function summarizeTelemetry(meta?: SolverMeta): TelemetryDiagnostic | undefined {
   if (!meta) return undefined;
   const elapsed = Number(meta.elapsed_secs ?? 0);
@@ -429,11 +433,29 @@ export function summarizeTelemetry(meta?: SolverMeta): TelemetryDiagnostic | und
   const stride = Math.max(1, Math.floor(traj.length / 10));
   const sampled = traj.filter((_, idx) => idx % stride === 0);
   if (traj.length > 0) sampled.push(traj[traj.length - 1]);
+
+  const movesPerSec = elapsed > 0 ? roundTo(moves / elapsed, 1) : 0;
+  const itersPerSec = elapsed > 0 ? roundTo(iterations / elapsed, 1) : 0;
+  const movesPerIter = iterations > 0 ? roundTo(moves / iterations, 2) : 0;
+
+  // 方案无关的遥测口径自检：提醒 Meta-Director 识别「误计内部元素循环」或「仅计外层大轮次」
+  let telemetryWarning: string | undefined;
+  if (movesPerSec > 20_000_000 && itersPerSec > 0 && movesPerIter >= 20) {
+    telemetryWarning = `口径疑似虚高（moves/iter=${movesPerIter}x）：可能将内部元素/行更新循环计入了 moves_evaluated，真实外层仅 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s，请核查源码勿误判已达物理极限`;
+  } else if (movesPerSec > 0 && itersPerSec > 0 && movesPerIter < 0.5) {
+    telemetryWarning = `口径疑似偏窄（moves/iter=${movesPerIter}x）：moves_evaluated 可能仅计了外层大轮次而非候选步数（外层 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s），跨岛对比时勿误判其慢数个数量级`;
+  } else if (movesPerSec > 80_000_000 && iterations <= 0) {
+    telemetryWarning = `吞吐极高（${Math.round(movesPerSec).toLocaleString("en-US")}/s）且未上报 iterations，请核查源码确认 moves_evaluated 严格按候选解/邻域步计数而非内部元素访问次数`;
+  }
+
   return {
     solveElapsedSecs: roundTo(elapsed, 4),
     iterations,
+    itersPerSec,
     movesEvaluated: moves,
-    movesPerSec: elapsed > 0 ? roundTo(moves / elapsed, 1) : 0,
+    movesPerSec,
+    movesPerIter,
+    telemetryWarning,
     lastImprovementSecs: roundTo(lastImproveSec, 3),
     stagnantFraction: elapsed > 0 ? roundTo(Math.max(0, elapsed - lastImproveSec) / elapsed, 3) : 0,
     trajectorySample: sampled,
