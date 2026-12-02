@@ -217,6 +217,7 @@ export interface EvalReport {
     objective: number;
     path: string;
     warmStart?: boolean;
+    parentSolutionId?: string;
     metrics?: Record<string, number>;
   }>;
   runs?: Array<Record<string, unknown>>;
@@ -235,9 +236,24 @@ export interface SolutionRecord {
   sourceAlgorithmName: string;
   sourceMode: "cold" | "warm" | "eval";
   parentSolutionId?: string;
+  /** 谱系盆地根 ID（方案无关：冷启/导入自成根，热启默认继承父解根，防单一谱系洗空解池） */
+  rootBasinId?: string;
   seed: number;
   elapsedWallSecs: number;
   foundAt: string;
+}
+
+/** 从任意历史运行目录导入的可验证精英解法引用（仅含客观源码路径与历史实测摘要，不注入主观先验） */
+export interface ImportedAlgorithmRef {
+  id: string;
+  originRun: string;
+  originId: string;
+  algorithmName: string;
+  codePath: string;
+  codeLines: number;
+  originPrimaryMetric: number | null;
+  originBestObjective: number | null;
+  keyMechanisms: string[];
 }
 
 /** 全局最优解刷新事件（用于绘制墙钟时间收敛轨迹） */
@@ -282,8 +298,12 @@ export interface FoundryAlgorithmStat {
   warmImprovements?: number;
   /** 是否已因长期零入池/零热启改进而被降权休眠 */
   pruned?: boolean;
-  /** 当前动态主力时长级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  /** 当前动态主力时长级别（兼容汇总，取冷/热主力挡位较高者） */
   currentLevel?: number;
+  /** 冷启动独立动态对数时长级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  coldLevel?: number;
+  /** 热启动独立动态对数时长级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  warmLevel?: number;
   /** 各对数时间级别的实测表现档案（按冷启动与热启动分桶记录，键如 "R-1"、"R0"、"R1"） */
   levelCurve?: Record<
     string,
@@ -349,6 +369,12 @@ export interface Individual {
   levelScores?: Record<string, number>;
   /** 相邻 2 倍时长阶梯的配对缩放收益（正值代表预算翻倍带来净提升） */
   scalingGain2x?: number | null;
+  /** 统一多核执行器中实测取得的真实最优解（冷启或严格热改，与官方验证共用同一实证账本） */
+  foundryBestObjective?: number | null;
+  /** 统一多核执行器中累计严格热启动改进父解次数 */
+  foundryWarmImprovements?: number;
+  /** 统一多核执行器中累计刷新历史全局最优解次数 */
+  foundryBestImprovements?: number;
   /** 遥测口径异常告警（如 moves/iter 异常） */
   telemetryWarning?: string;
   metrics: Record<string, number>;
@@ -405,6 +431,8 @@ export interface RunSettings {
   sprintRatio: number;
   /** 多样化精英解池容量（默认 24） */
   poolSize: number;
+  /** 可选逗号分隔的历史演化运行目录列表，导入其中的精英解法与解供本轮从零知识演化借鉴学习 */
+  importRuns?: string[];
   /** 是否在 solution 模式下放宽候选算法多线程限制（默认 false，推荐进程级多核协作） */
   allowMultithread: boolean;
   baselineOverride?: string;
@@ -460,6 +488,8 @@ export interface PersistedState {
   startedAtMs?: number;
   deadlineAtMs?: number;
   foundrySummary?: FoundrySummary;
+  /** 从历史运行目录客观导入的精英解法索引（供多核工厂直接运行与演化岛屿只读借鉴） */
+  importedAlgorithms?: ImportedAlgorithmRef[];
   audits: GenerationAudit[];
   individuals: Record<string, Individual>;
 }
@@ -512,6 +542,12 @@ export interface AgentPresetConfig {
 export interface StageSchedule {
   wallBudgetSecs: number;
   sprintReserveSecs: number;
+  /** 最终跨岛融合阶段专属保留时间，避免被多开一代挤掉 */
+  synthesisReserveSecs: number;
+  /** 每代官方验证后的自适应全核收割窗口基础时长（秒） */
+  harvestBaseSecs: number;
+  /** 自适应收割窗口在连续破纪录时的最大延长上限（秒） */
+  harvestMaxSecs: number;
   scoutTimeoutSecs: number;
   bootstrapTimeoutSecs: number;
   islandTimeoutSecs: number;

@@ -13,6 +13,7 @@ import type {
   FoundrySummary,
   GenerationAudit,
   HypothesisItem,
+  ImportedAlgorithmRef,
   Individual,
   IslandSpec,
   PersistedState,
@@ -52,6 +53,7 @@ export class IslandDB {
   readonly toolsDir: string;
   readonly diagnoseToolPath: string;
   readonly sharedDir: string;
+  readonly importedDir: string;
   readonly islandsPath: string;
 
   config: RunSettings;
@@ -71,6 +73,7 @@ export class IslandDB {
   startedAtMs?: number;
   deadlineAtMs?: number;
   foundrySummary?: FoundrySummary;
+  importedAlgorithms: ImportedAlgorithmRef[] = [];
   audits: GenerationAudit[] = [];
   individuals: Record<string, Individual> = {};
 
@@ -84,6 +87,7 @@ export class IslandDB {
     this.toolsDir = path.join(this.runDir, "tools");
     this.diagnoseToolPath = path.join(this.toolsDir, "diagnose.ts");
     this.sharedDir = path.join(this.runDir, "shared");
+    this.importedDir = path.join(this.runDir, "imported");
     this.islandsPath = path.join(this.runDir, "islands.json");
     this.config = config;
     this.specs = specs;
@@ -118,6 +122,7 @@ export class IslandDB {
       startedAtMs: this.startedAtMs,
       deadlineAtMs: this.deadlineAtMs,
       foundrySummary: this.foundrySummary,
+      importedAlgorithms: this.importedAlgorithms.length > 0 ? this.importedAlgorithms : undefined,
       audits: this.audits,
       individuals: this.individuals,
     };
@@ -158,6 +163,7 @@ export class IslandDB {
     db.startedAtMs = raw.startedAtMs;
     db.deadlineAtMs = raw.deadlineAtMs;
     db.foundrySummary = raw.foundrySummary;
+    db.importedAlgorithms = Array.isArray(raw.importedAlgorithms) ? raw.importedAlgorithms : [];
     db.audits = raw.audits ?? [];
     db.individuals = raw.individuals ?? {};
     return db;
@@ -213,6 +219,138 @@ export class IslandDB {
     if (cands.length === 0) return null;
     cands.sort((a, b) => this.compareIndividuals(a, b));
     return cands[0];
+  }
+
+  /** 将统一多核求解工厂的实测极值与热改战绩回写至档案个体，消除前后台评价割裂 */
+  syncFoundryStats(summary?: FoundrySummary | null): boolean {
+    if (!summary || !Array.isArray(summary.algorithms)) return false;
+    let changed = false;
+    for (const st of summary.algorithms) {
+      const ind = this.individuals[st.id];
+      if (!ind) continue;
+      if (st.bestObjective !== null && ind.foundryBestObjective !== st.bestObjective) {
+        ind.foundryBestObjective = st.bestObjective;
+        changed = true;
+      }
+      const wi = st.warmImprovements ?? 0;
+      if (ind.foundryWarmImprovements !== wi) {
+        ind.foundryWarmImprovements = wi;
+        changed = true;
+      }
+      if (ind.foundryBestImprovements !== st.bestImprovements) {
+        ind.foundryBestImprovements = st.bestImprovements;
+        changed = true;
+      }
+    }
+    this.foundrySummary = summary;
+    return changed;
+  }
+
+  /**
+   * 面向深水精修 / 破壁岛（breaker / refine）的个体比较器：
+   * 优先比较真实深水产出（工厂独立最优、官方严格热启破壁值）与热启严格改进幅度，
+   * 避免破壁主力仅因 60s 冷启动均值略弱而被短视淘汰。
+   */
+  compareForDeepRefinement(a: Individual, b: Individual): number {
+    if (a.valid !== b.valid) return a.valid ? -1 : 1;
+    if (!a.valid && !b.valid) return a.id.localeCompare(b.id);
+    const dir = this.problem.objective.direction;
+
+    const bestDeepOf = (ind: Individual): number => {
+      const vals: number[] = [];
+      if (typeof ind.foundryBestObjective === "number" && Number.isFinite(ind.foundryBestObjective)) {
+        vals.push(orientMetric(dir, ind.foundryBestObjective));
+      }
+      if (
+        typeof ind.warmObjective === "number" &&
+        Number.isFinite(ind.warmObjective) &&
+        typeof ind.warmDelta === "number" &&
+        ((dir === "minimize" && ind.warmDelta < 0) || (dir === "maximize" && ind.warmDelta > 0))
+      ) {
+        vals.push(orientMetric(dir, ind.warmObjective));
+      }
+      if (
+        typeof ind.warmMidObjective === "number" &&
+        Number.isFinite(ind.warmMidObjective) &&
+        typeof ind.warmMidDelta === "number" &&
+        ((dir === "minimize" && ind.warmMidDelta < 0) || (dir === "maximize" && ind.warmMidDelta > 0))
+      ) {
+        vals.push(orientMetric(dir, ind.warmMidObjective));
+      }
+      return vals.length > 0 ? Math.min(...vals) : Number.POSITIVE_INFINITY;
+    };
+
+    const da = bestDeepOf(a);
+    const db = bestDeepOf(b);
+    if (da !== db) return da - db;
+
+    const warmGainOf = (ind: Individual): number => {
+      const wd =
+        typeof ind.warmDelta === "number" && Number.isFinite(ind.warmDelta)
+          ? Math.max(0, dir === "minimize" ? -ind.warmDelta : ind.warmDelta)
+          : 0;
+      const wmd =
+        typeof ind.warmMidDelta === "number" && Number.isFinite(ind.warmMidDelta)
+          ? Math.max(0, dir === "minimize" ? -ind.warmMidDelta : ind.warmMidDelta)
+          : 0;
+      const fwi = ind.foundryWarmImprovements ?? 0;
+      const fbi = ind.foundryBestImprovements ?? 0;
+      return fbi * 10 + wd * 3 + wmd * 1.5 + Math.min(10, fwi);
+    };
+    const ga = warmGainOf(a);
+    const gb = warmGainOf(b);
+    if (ga !== gb) return gb - ga;
+
+    return this.compareIndividuals(a, b);
+  }
+
+  /** 按岛屿角色返回最匹配的主父代（breaker/refine 看深水破壁实效，其余看冷启均值与缩放） */
+  islandBestForMode(islandIdx: number, mode?: IslandSpec["mode"], minGen?: number): Individual | null {
+    const cands = this.islandHistory(islandIdx).filter(
+      (i) => i.valid && (minGen === undefined || i.generation >= minGen),
+    );
+    if (cands.length === 0) return null;
+    if (this.config.goal === "solution" && (mode === "breaker" || mode === "refine")) {
+      cands.sort((a, b) => this.compareForDeepRefinement(a, b));
+      return cands[0];
+    }
+    cands.sort((a, b) => this.compareIndividuals(a, b));
+    return cands[0];
+  }
+
+  /**
+   * 面向统一多核求解组合的多视角算法筛选（冷启顶尖 + 深水破壁顶尖 + 近两代新演化），
+   * 彻底杜绝高价值破壁/模因算法因短时冷启均值靠后被截断移出组合。
+   */
+  selectPortfolioIndividuals(limit = 16): Individual[] {
+    const allValids = this.validIndividuals();
+    if (allValids.length <= limit) return allValids;
+
+    const picked = new Map<string, Individual>();
+    const addList = (list: Individual[], cap: number) => {
+      let n = 0;
+      for (const ind of list) {
+        if (picked.size >= limit || n >= cap) break;
+        if (!picked.has(ind.id)) {
+          picked.set(ind.id, ind);
+          n += 1;
+        }
+      }
+    };
+
+    const recentFloor = Math.max(0, this.completedGenerations - 1);
+    const recent = allValids.filter((i) => i.generation >= recentFloor && i.role !== "baseline");
+    const byDeep = [...allValids].sort((a, b) => this.compareForDeepRefinement(a, b));
+    const byScaling = [...allValids]
+      .filter((i) => typeof i.scalingGain2x === "number" && i.scalingGain2x > 0)
+      .sort((a, b) => (b.scalingGain2x ?? 0) - (a.scalingGain2x ?? 0));
+
+    addList(recent, Math.max(4, Math.ceil(limit * 0.4)));
+    addList(byDeep, Math.max(4, Math.ceil(limit * 0.35)));
+    addList(allValids, Math.max(4, Math.ceil(limit * 0.35)));
+    addList(byScaling, limit);
+    addList(allValids, limit);
+    return Array.from(picked.values());
   }
 
   /** 基准吞吐参考（优先取 baseline 吞吐，缺失时取全局中位吞吐，用于方案无关的相对效率计算） */
@@ -433,8 +571,10 @@ export class IslandDB {
     }
 
     const minGen = spec?.bornAtGen && spec.bornAtGen > 0 ? spec.bornAtGen + 1 : undefined;
-    // 优先沿袭本岛自身血统（即便本代刚重置无有效史也优先退回干净基线，而非用全局冠军覆写异构岛屿）
-    const ownBest = this.islandBest(islandIdx, minGen) ?? this.islandBest(islandIdx);
+    // 按岛屿角色沿袭本岛自身血统（breaker/refine 选真实深水破壁最强者，其余选冷启最强者；无有效史退回干净基线）
+    const ownBest =
+      this.islandBestForMode(islandIdx, spec?.mode, minGen) ??
+      this.islandBestForMode(islandIdx, spec?.mode);
     const parent = ownBest ?? validBase ?? this.globalBest();
     const n = this.specs.length;
     if (nextGen <= 1 || n < 2) {
@@ -585,52 +725,32 @@ export class IslandDB {
       metrics.throughput_ratio = refMps > 0 ? Math.round((metrics.moves_per_sec / refMps) * 100) / 100 : 1.0;
     }
 
-    // 记录官方同步热启动评测指标与结构位移（solution 模式下由 verifier 并行产出）
-    if (typeof report.warm_base_objective === "number" && Number.isFinite(report.warm_base_objective)) {
-      ind.warmBaseObjective = report.warm_base_objective;
-    }
-    if (typeof report.warm_start_objective === "number" && Number.isFinite(report.warm_start_objective)) {
-      ind.warmObjective = report.warm_start_objective;
-      metrics.warm_objective = report.warm_start_objective;
-    }
-    if (typeof report.warm_delta === "number" && Number.isFinite(report.warm_delta)) {
-      ind.warmDelta = report.warm_delta;
-      metrics.warm_delta = report.warm_delta;
-    }
-    if (typeof report.warm_distance === "number" && Number.isFinite(report.warm_distance)) {
-      ind.warmDistance = report.warm_distance;
-      metrics.warm_distance = report.warm_distance;
-    }
-    if (
-      typeof report.warm_mid_base_objective === "number" &&
-      Number.isFinite(report.warm_mid_base_objective)
-    ) {
-      ind.warmMidBaseObjective = report.warm_mid_base_objective;
-    }
-    if (typeof report.warm_mid_objective === "number" && Number.isFinite(report.warm_mid_objective)) {
-      ind.warmMidObjective = report.warm_mid_objective;
-      metrics.warm_mid_objective = report.warm_mid_objective;
-    }
-    if (typeof report.warm_mid_delta === "number" && Number.isFinite(report.warm_mid_delta)) {
-      ind.warmMidDelta = report.warm_mid_delta;
-      metrics.warm_mid_delta = report.warm_mid_delta;
-    }
-    if (typeof report.warm_mid_distance === "number" && Number.isFinite(report.warm_mid_distance)) {
-      ind.warmMidDistance = report.warm_mid_distance;
-      metrics.warm_mid_distance = report.warm_mid_distance;
-    }
+    const copyNum = (
+      val: unknown,
+      onInd: (n: number) => void,
+      metricKey?: string,
+    ) => {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        onInd(val);
+        if (metricKey) metrics[metricKey] = val;
+      }
+    };
+    copyNum(report.warm_base_objective, (n) => (ind.warmBaseObjective = n));
+    copyNum(report.warm_start_objective, (n) => (ind.warmObjective = n), "warm_objective");
+    copyNum(report.warm_delta, (n) => (ind.warmDelta = n), "warm_delta");
+    copyNum(report.warm_distance, (n) => (ind.warmDistance = n), "warm_distance");
+    copyNum(report.warm_mid_base_objective, (n) => (ind.warmMidBaseObjective = n));
+    copyNum(report.warm_mid_objective, (n) => (ind.warmMidObjective = n), "warm_mid_objective");
+    copyNum(report.warm_mid_delta, (n) => (ind.warmMidDelta = n), "warm_mid_delta");
+    copyNum(report.warm_mid_distance, (n) => (ind.warmMidDistance = n), "warm_mid_distance");
+    copyNum(report.scaling_gain_2x, (n) => (ind.scalingGain2x = n), "scaling_gain_2x");
     if (report.level_scores && typeof report.level_scores === "object") {
       ind.levelScores = { ...report.level_scores };
     }
-    if (typeof report.scaling_gain_2x === "number" && Number.isFinite(report.scaling_gain_2x)) {
-      ind.scalingGain2x = report.scaling_gain_2x;
-      metrics.scaling_gain_2x = report.scaling_gain_2x;
-    }
-    if (typeof report.telemetry_warning === "string" && report.telemetry_warning.trim()) {
-      ind.telemetryWarning = report.telemetry_warning.trim();
-    } else {
-      ind.telemetryWarning = undefined;
-    }
+    ind.telemetryWarning =
+      typeof report.telemetry_warning === "string" && report.telemetry_warning.trim()
+        ? report.telemetry_warning.trim()
+        : undefined;
 
     // 核对候选源码与主父代是否逐字节一致（防止回退零改动文件靠随机种子噪声被误判为显著进步）
     ind.unchangedFromParent = false;
@@ -750,6 +870,23 @@ export class IslandDB {
     }
   }
 
+  /** 生成供提示词引用的「历史运行导入解法」极简只读索引（未导入历史运行时返回空串，零额外 token） */
+  formatImportedAlgorithmsForPrompt(maxRows = 8): string {
+    if (this.importedAlgorithms.length === 0) return "";
+    const rows = this.importedAlgorithms.slice(0, maxRows).map((a, idx) => {
+      const stats = [
+        a.originBestObjective !== null ? `历史单点最优=${a.originBestObjective}` : "",
+        a.originPrimaryMetric !== null ? `历史均值=${a.originPrimaryMetric}` : "",
+        `${a.codeLines}行`,
+      ]
+        .filter(Boolean)
+        .join("，");
+      const mech = a.keyMechanisms.length > 0 ? ` | 机制：${a.keyMechanisms.slice(0, 3).join("；")}` : "";
+      return `${idx + 1}. \`${a.id}\`（来源 \`${a.originRun}\`，${a.algorithmName}，${stats}）| 源码：\`${a.codePath}\`${mech}`;
+    });
+    return rows.join("\n");
+  }
+
   formatBriefMetrics(ind: Individual): string {
     if (!ind.valid || ind.primaryMetric === null) {
       return `无效（${ind.error.slice(0, 80)}）`;
@@ -775,6 +912,10 @@ export class IslandDB {
     if (typeof ind.scalingGain2x === "number" && Number.isFinite(ind.scalingGain2x)) {
       const sg = ind.scalingGain2x;
       parts.push(`2x缩放=${sg >= 0 ? "+" : ""}${sg}`);
+    }
+    if (typeof ind.foundryBestObjective === "number" && Number.isFinite(ind.foundryBestObjective)) {
+      const fImp = ind.foundryWarmImprovements ?? 0;
+      parts.push(`池最优=${ind.foundryBestObjective}${fImp > 0 ? `(热改${fImp}次)` : ""}`);
     }
     for (const dm of obj.displayMetrics) {
       if (dm.metric === obj.metric) continue;
@@ -871,7 +1012,12 @@ export class IslandDB {
       );
       for (const a of foundryStats.algorithms) {
         const nameLabel = a.pruned ? `${a.name.slice(0, 22)}(休眠)` : a.name.slice(0, 28);
-        const lvLabel = a.currentLevel !== undefined ? formatBudgetLevel(a.currentLevel) : "-";
+        const lvLabel =
+          a.coldLevel !== undefined && a.warmLevel !== undefined
+            ? `C:${formatBudgetLevel(a.coldLevel)}/W:${formatBudgetLevel(a.warmLevel)}`
+            : a.currentLevel !== undefined
+              ? formatBudgetLevel(a.currentLevel)
+              : "-";
         const curveStr = a.levelCurve
           ? Object.entries(a.levelCurve)
               .sort((x, y) => Number(x[0].slice(1)) - Number(y[0].slice(1)))
@@ -883,6 +1029,15 @@ export class IslandDB {
         );
       }
       lines.push("");
+    }
+
+    if (this.importedAlgorithms.length > 0) {
+      lines.push(
+        "## 跨运行导入的历史精英解法（只读参考）",
+        "",
+        this.formatImportedAlgorithmsForPrompt(12),
+        "",
+      );
     }
 
     const baseline = this.baseline();

@@ -215,11 +215,19 @@ export function buildScoutPrompt(opts: {
   const retrySection = retryHint
     ? `\n## ⚠️ 上轮补齐重试\n- 缺失项：${retryHint}\n- 请直接复用已落盘的产物（若 \`${db.diagnoseToolPath}\` 已存在且可用则无需重写），优先补齐缺失文件并立刻写入最终 JSON \`${resultFile}\`。\n`
     : "";
+  const importedMd = db.formatImportedAlgorithmsForPrompt(6);
+  const importedPoolHint =
+    isSolutionGoal && fs.existsSync(path.join(db.runDir, "solutions", "pool.json"))
+      ? `\n- 已验算导入的历史精英解目录：\`${path.join(db.runDir, "solutions", "active_pool")}\`（可直接用新建的 \`tools/diagnose.ts\` 解剖其中最优解的残余瓶颈）。`
+      : "";
+  const importedSection = importedMd
+    ? `\n## 历史运行可借鉴产物（只读参考，本轮仍从零构建独立洞察与诊断）\n- 以下精英解法已通过官方客观验算导入本运行目录（可直接读取分析其结构与瓶颈，或设计超越它们的正交新范式）：${importedPoolHint}\n${importedMd}\n`
+    : "";
 
   return `阶段 0A：问题侦察与研究蓝图 — ${problem.title}
 
 你是组合优化研究员（Scout）。本阶段**只需侦察数据结构并规划研究蓝图，不需要编写完整求解器**（求解器由后续阶段构建）。${goalLine}
-${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}${retrySection}
+${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}${retrySection}${importedSection}
 ## 入口文件
 ${contextMd}
 - 数据目录（只读）：\`${problem.problemDir}\`
@@ -417,6 +425,10 @@ ${parent.diagnosticsSummary}
 
   const baseline = db.baseline();
   const gbest = db.globalBest();
+  const importedMd = db.formatImportedAlgorithmsForPrompt(6);
+  const importedSection = importedMd
+    ? `\n## 历史运行可借鉴解法（只读参考，已热注入多核工厂；可自由借鉴/融合或跳出其框架）\n${importedMd}\n`
+    : "";
 
   return `岛 ${spec.idx}：${spec.title} — 第 ${generation} 代（${spec.mode ?? "explore"}）
 
@@ -427,7 +439,7 @@ ${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}
 ${contextMd}
 ${hasInsights ? `- 活体研究笔记（**建议先读**，含最新规律与教训）：\`${db.insightsPath}\`` : ""}
 ${sharedLine}
-${solutionSection}
+${solutionSection}${importedSection}
 ## 本岛方向（作为出发点而非死板清单，发现更高杠杆思路可自主推进）
 - **任务**：${modeDirective}
 - **范式**：${spec.paradigm} — ${spec.mission}
@@ -437,7 +449,7 @@ ${alertsMd}${parentSection}${migrantSection}
 ## 硬边界
 - **唯一可写文件**：\`${candidatePath}\`（严禁触碰 ${immutableMd} 及其他岛目录）。
 - **行数上限**：建议 ≤ ${cfg.codeLineSoftLimit} 行，**硬上限 ${cfg.codeLineHardLimit} 行（超出直接拒收）**。
-- **平滑缩放**：求解器自身 \`--time-budget\` 接收秒数，所有调度须随预算自适应；探索与多核工厂共用 \`R0=1m\` 对数阶梯（官方主评 ${evalLevelLabel} 并行对照 ${formatBudgetLevel(evalLevel - 1)}${isSolutionGoal ? "，后台工厂按各算法实测动态 ×2 / ÷2 自动爬升至更高挡位" : ""}）。
+- **跨尺度平滑缩放**：求解器自身 \`--time-budget\` 接收秒数，探索与多核工厂共用 \`R0=1m\` 对数阶梯（官方主评 ${evalLevelLabel} 并行对照 ${formatBudgetLevel(evalLevel - 1)}${isSolutionGoal ? "，多核工厂对冷/热各自按实测动态 ×2/÷2 爬升至 R1=2m / R2=4m / R3=8m / R4=16m" : ""}）；预算放大时应真正加深搜索动力学（如更慢退火/相变节奏、更深种群重组或更大尺度子块重修），切忌只靠机械重复短重启。
 - **诚实遥测**：\`--meta\` 的 \`moves_evaluated\` 严格计候选解/邻域步评估次数（勿计内层元素循环），同步上报 \`iterations\`。
 ${isSolutionGoal ? "- **热启动协议**：必须支持 `--init <file>`（不差于初解），推荐支持 `--init-mate <file>`（异盆地配偶解）与 `--init-dir <dir>`（活跃精英池目录）。" : ""}
 ${extraRulesMd}
@@ -525,6 +537,8 @@ export function buildMetaDirectorPrompt(opts: {
     pendingBacklog.length > 0
       ? pendingBacklog.map((h) => `- [${h.status}/${h.priority}] \`${h.id}\` ${h.title}`).join("\n")
       : "（无待探索假说）";
+  const importedMd = db.formatImportedAlgorithmsForPrompt(6);
+  const importedBlock = importedMd ? `\n## 历史运行导入解法（只读参考）\n${importedMd}\n` : "";
 
   const solutionAuditMd =
     isSolutionGoal && solutionContext
@@ -560,7 +574,7 @@ ${leaderboardMd || "（暂无）"}
 
 ## 当前活跃岛屿 & 待探索假说
 ${activeIslandsMd}
-${backlogMd}
+${backlogMd}${importedBlock}
 
 ## 优先级与权限（仅限 \`${db.runDir}\`，严禁触碰 \`${db.problem.problemDir}\`）
 1. **必做 ① — 更新 \`${db.insightsPath}\`**（精炼中文）：提炼本代新规律、已证伪教训、真实效率/膨胀问题与当前最优解破壁点（注意核对 \`iters/s\` 与 \`m/i\` 防遥测失真）。
@@ -636,7 +650,7 @@ ${donorsMd}
 ## 硬边界
 - **唯一可写文件**：\`${candidatePath}\`（严禁改动 ${immutableMd}）。
 - **拒绝机械拼接**：目标 ≤ **${targetLines} 行**（**硬上限 ${cfg.codeLineHardLimit} 行**），只保留真正正交且有净收益的机制。
-- 所有调度须随 \`--time-budget\` 平滑缩放；\`--meta\` 的 \`moves_evaluated\` 严格计候选解/邻域步评估次数并同步上报 \`iterations\`。
+- 所有调度须随 \`--time-budget\` 平滑加深搜索动力学（勿仅机械重复短重启），以充分吃满 R1~R4 高时长挡位；\`--meta\` 的 \`moves_evaluated\` 严格计候选解/邻域步评估次数并同步上报 \`iterations\`。
 ${extraRulesMd}
 
 ## 快速自测（\`verify --time-budget\` 按 \`R0=1m\` 对数 \`k\` 指定，官方主评 ${evalLevelLabel}）

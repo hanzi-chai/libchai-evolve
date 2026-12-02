@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { IslandDB } from "./archive.ts";
 import type { CLIBatchRunner } from "./backends.ts";
-import { checkCandidatePolicy } from "./problem.ts";
+import { checkCandidatePolicy, isObjectiveBetter, orientMetric } from "./problem.ts";
 import {
   AGENT_OUTPUT_SCHEMA,
   buildBootstrapPrompt,
@@ -24,7 +24,7 @@ import {
   type SolutionLiveContext,
 } from "./prompts.ts";
 import { type FoundryAlgoRole, SolutionFoundry } from "./solution-foundry.ts";
-import { SolutionPool } from "./solution-pool.ts";
+import { collectSolutionFilesFromSources, SolutionPool } from "./solution-pool.ts";
 import { formatCheckTimeCommand, installCheckTimeTool, writeTaskClock } from "./task-clock.ts";
 import type {
   AgentOutput,
@@ -33,6 +33,7 @@ import type {
   EvolutionMode,
   FoundrySummary,
   GenerationAudit,
+  ImportedAlgorithmRef,
   Individual,
   IslandSpec,
   MetaDecisionKind,
@@ -44,6 +45,7 @@ import type {
 } from "./types.ts";
 import {
   budgetLevelToSecs,
+  countFileLines,
   ensureDir,
   formatBudgetLevel,
   formatDurationSecs,
@@ -54,6 +56,7 @@ import {
   runTimestampSlug,
   Semaphore,
   secsToNearestBudgetLevel,
+  sha256Hex,
   writeJsonAtomic,
 } from "./utils.ts";
 import {
@@ -70,6 +73,7 @@ export interface RunOptions {
   cores?: number;
   sprintRatio?: number;
   poolSize?: number;
+  importRuns?: string[];
   allowMultithread?: boolean;
   runName?: string;
   resumeDir?: string;
@@ -143,79 +147,163 @@ function makeUniqueSlug(base: string, used: Set<string>): string {
 }
 
 function buildFallbackIslands(count: number): IslandSpec[] {
-  const pool: Array<Omit<IslandSpec, "idx">> = [
-    {
-      slug: "fast_local_tabu",
-      title: "极速增量局搜与自适应禁忌",
-      paradigm: "紧凑缓存友好数据结构 + 高吞吐增量评估 + 自适应禁忌与动态加权",
-      mission: "优先压榨底层增量评估吞吐，用简洁高效的局部搜索与禁忌/动态权重机制深入挖掘深层局部最优。",
-      keyIdeas: ["构建极简低开销增量数据结构", "自适应禁忌表打破短周期循环", "动态冲突加权逃逸局部平台"],
-      bornAtGen: 0,
-      mode: "explore",
-    },
-    {
-      slug: "large_neighborhood",
-      title: "热点驱动大邻域破坏与重建",
-      paradigm: "聚焦瓶颈变量簇的大邻域破坏-重建（LNS / ALNS）与精确子问题重排",
-      mission: "以大尺度结构重组跳出单步局搜无法跨越的盆地壁垒，聚焦误差最集中的耦合子图。",
-      keyIdeas: [
-        "定位高误差冲突簇做定向破坏",
-        "构造高效率贪心或受限精确重建",
-        "配合短程快速局搜吸收重建红利",
-      ],
-      bornAtGen: 0,
-      mode: "explore",
-    },
-    {
-      slug: "population_memetic",
-      title: "种群精英交叉与盆地漏斗筛选",
-      paradigm: "多起点漏斗筛选 + 精英种群结构对齐交叉与路径重连（Memetic）",
-      mission: "通过多初始盆地筛优与精英共识交叉降低跨种子方差，在全局盆地间传递优秀结构片段。",
-      keyIdeas: [
-        "多起点分阶段淘汰筛选优质宏观盆地",
-        "识别并保留精英解之间的共识结构",
-        "对分歧变量执行冲突引导重组",
-      ],
-      bornAtGen: 0,
-      mode: "explore",
-    },
-    {
-      slug: "smooth_annealing_chain",
-      title: "平滑代理势能与链式复合移动",
-      paradigm: "多温度平滑代理势能退火/回火 + 深度链式复合移动（Ejection Chain）",
-      mission: "借助平滑连续/二次代理目标突破离散零梯度高原，并用多步复合移动解除强耦合死锁。",
-      keyIdeas: [
-        "设计 O(1) 增量的平滑代理能量函数",
-        "多温度副本协同退火兼顾探索与收敛",
-        "引入多步链式弹射或联合双变量精确扫描",
-      ],
-      bornAtGen: 0,
-      mode: "explore",
-    },
-    {
-      slug: "structural_decomposition",
-      title: "结构分解与分层先验构造",
-      paradigm: "问题核心子图提取 + 分层骨架构造 + 精细全目标收敛",
-      mission: "先分离问题中起主导作用的强约束或高频核心子结构求高质量骨架，再扩展到完整目标联合优化。",
-      keyIdeas: [
-        "提取高频或强约束核心子问题",
-        "分层构造低冲突骨架再逐步引入全目标",
-        "末端执行高精准全目标微调",
-      ],
-      bornAtGen: 0,
-      mode: "explore",
-    },
+  const pool: Array<[string, string, string, string, string[]]> = [
+    ["fast_local_tabu", "极速增量局搜与自适应禁忌", "高吞吐增量评估 + 自适应禁忌与动态加权", "压榨增量吞吐并深入挖掘局部最优。", ["极简增量结构", "自适应禁忌", "动态冲突加权"]],
+    ["large_neighborhood", "热点驱动大邻域破坏与重建", "瓶颈变量簇 LNS/ALNS + 受限精确重排", "以大尺度结构重组跨越单步局搜壁垒。", ["定位冲突簇破坏", "精确或束搜索重建", "短程局搜吸收"]],
+    ["population_memetic", "种群精英交叉与路径重连", "多起点筛优 + 精英共识交叉与路径重连", "跨盆地传递优秀结构片段并降低方差。", ["多起点盆地筛优", "共识结构保留", "分歧变量重组"]],
+    ["smooth_annealing_chain", "平滑势能退火与复合移动", "多温度退火/回火 + 链式复合移动", "借助概率上坡与多步复合移动解除死锁。", ["平滑代理势能", "多温度自适应退火", "多步复合移动"]],
   ];
-  const out: IslandSpec[] = [];
-  for (let i = 0; i < Math.max(2, count); i++) {
-    const base = pool[i % pool.length];
-    out.push({
-      ...base,
-      idx: i,
-      slug: i < pool.length ? base.slug : `${base.slug}_${i}`,
-    });
+  return Array.from({ length: Math.max(2, count) }, (_, i) => {
+    const [slug, title, paradigm, mission, keyIdeas] = pool[i % pool.length];
+    return { idx: i, slug: i < pool.length ? slug : `${slug}_${i}`, title, paradigm, mission, keyIdeas, bornAtGen: 0, mode: "explore" };
+  });
+}
+
+/** 从任意多个历史运行目录客观导入精英「解法」与经官方验算的「解」（不注入主观文本偏见，保持每次从零知识演化） */
+export async function importPriorRuns(
+  db: IslandDB,
+  runDirs: string[],
+  log: (msg: string) => void = console.log,
+): Promise<{ importedSolutions: number; importedAlgorithms: number }> {
+  const cleanedDirs = Array.from(new Set(runDirs.map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d))));
+  if (cleanedDirs.length === 0) return { importedSolutions: 0, importedAlgorithms: 0 };
+
+  // 1. 客观验算并导入历史「解」（自动受谱系根与单盆地封顶保护，天然融合多 run 正交盆地）
+  let importedSolutions = 0;
+  if (db.config.goal === "solution") {
+    const solFiles = collectSolutionFilesFromSources(cleanedDirs);
+    if (solFiles.length > 0) {
+      const pool = new SolutionPool({ runDir: db.runDir, problem: db.problem, poolSize: db.config.poolSize });
+      for (let i = 0; i < solFiles.length; i++) {
+        const sc = await scoreSolutionFile(db.problem, solFiles[i]);
+        if (sc.valid && sc.objective !== undefined && Number.isFinite(sc.objective)) {
+          const adm = pool.admit({
+            solutionPath: solFiles[i],
+            objective: sc.objective,
+            metrics: sc.metrics ?? {},
+            sourceAlgorithmId: "imported_sol",
+            sourceAlgorithmName: path.basename(solFiles[i]),
+            sourceMode: "eval",
+            seed: i + 1,
+            elapsedWallSecs: 0,
+          });
+          if (adm.admitted) importedSolutions += 1;
+        }
+      }
+      log(
+        `[跨运行导入·解] 扫描 ${cleanedDirs.length} 个目录共 ${solFiles.length} 个候选解 -> 验算入池 ${importedSolutions} 个（当前最优=${pool.bestObjective ?? "-"}，独立谱系=${pool.distinctBasinCount()}）`,
+      );
+    }
   }
-  return out;
+
+  // 2. 客观采集并按源码哈希去重导入历史精英「解法」（复制至 run_dir/imported/，自包含只读参考）
+  ensureDir(db.importedDir);
+  const seenHashes = new Set<string>();
+  const collected: ImportedAlgorithmRef[] = [];
+  const ext = path.extname(db.problem.candidateFilename) || ".rs";
+  const dir = db.problem.objective.direction;
+
+  const tryAddSolver = (opts: {
+    originRun: string;
+    originId: string;
+    algorithmName: string;
+    srcPath: string;
+    originPrimaryMetric: number | null;
+    originBestObjective: number | null;
+    keyMechanisms: string[];
+  }) => {
+    if (!fs.existsSync(opts.srcPath)) return;
+    if (
+      checkCandidatePolicy(db.problem, opts.srcPath, db.config.codeLineHardLimit, {
+        allowMultithread: db.config.allowMultithread,
+      }) !== null
+    ) {
+      return;
+    }
+    const content = fs.readFileSync(opts.srcPath, "utf-8");
+    const h = sha256Hex(content);
+    if (seenHashes.has(h)) return;
+    seenHashes.add(h);
+    const idx = collected.length + 1;
+    const safeRun = sanitizeSlug(opts.originRun, "run").slice(0, 24);
+    const safeOrig = sanitizeSlug(opts.originId, `algo_${idx}`).slice(0, 28);
+    const impId = `imp_${String(idx).padStart(2, "0")}_${safeOrig}`;
+    const destPath = path.join(db.importedDir, `${impId}_${safeRun}${ext}`);
+    fs.copyFileSync(opts.srcPath, destPath);
+    collected.push({
+      id: impId,
+      originRun: opts.originRun,
+      originId: opts.originId,
+      algorithmName: opts.algorithmName || opts.originId,
+      codePath: destPath,
+      codeLines: countFileLines(destPath),
+      originPrimaryMetric: opts.originPrimaryMetric,
+      originBestObjective: opts.originBestObjective,
+      keyMechanisms: opts.keyMechanisms.slice(0, 4),
+    });
+  };
+
+  for (const runPath of cleanedDirs) {
+    if (!fs.existsSync(runPath) || !fs.statSync(runPath).isDirectory()) continue;
+    const originRun = path.basename(runPath);
+    if (fs.existsSync(path.join(runPath, "state.json"))) {
+      try {
+        const prevDb = IslandDB.load(runPath, db.problem);
+        const fStats = readJsonIfExists<FoundrySummary>(path.join(runPath, "foundry", "foundry_stats.json"));
+        if (fStats) prevDb.syncFoundryStats(fStats);
+        for (const ind of prevDb.selectPortfolioIndividuals(6)) {
+          if (ind.role === "baseline" && prevDb.validIndividuals().length > 1) continue;
+          const bestObj =
+            typeof ind.foundryBestObjective === "number"
+              ? ind.foundryBestObjective
+              : typeof ind.metrics.best_objective === "number"
+                ? ind.metrics.best_objective
+                : null;
+          tryAddSolver({
+            originRun,
+            originId: ind.id,
+            algorithmName: ind.algorithmName || ind.islandSlug,
+            srcPath: ind.codePath,
+            originPrimaryMetric: ind.primaryMetric,
+            originBestObjective: bestObj,
+            keyMechanisms: ind.keyMechanisms,
+          });
+        }
+      } catch {
+        // 忽略损坏的历史 state.json
+      }
+    }
+    const champCode = path.join(runPath, "champion", `best_${db.problem.candidateFilename}`);
+    if (fs.existsSync(champCode)) {
+      tryAddSolver({
+        originRun,
+        originId: "champion",
+        algorithmName: `${originRun} 冠军解法`,
+        srcPath: champCode,
+        originPrimaryMetric: null,
+        originBestObjective: null,
+        keyMechanisms: [],
+      });
+    }
+  }
+
+  // 按历史单点最优、再按历史均值排序，保留最多 12 个不重复历史精英解法
+  collected.sort((a, b) => {
+    const ba = a.originBestObjective !== null ? orientMetric(dir, a.originBestObjective) : Number.POSITIVE_INFINITY;
+    const bb = b.originBestObjective !== null ? orientMetric(dir, b.originBestObjective) : Number.POSITIVE_INFINITY;
+    if (ba !== bb) return ba - bb;
+    const pa = a.originPrimaryMetric !== null ? orientMetric(dir, a.originPrimaryMetric) : Number.POSITIVE_INFINITY;
+    const pb = b.originPrimaryMetric !== null ? orientMetric(dir, b.originPrimaryMetric) : Number.POSITIVE_INFINITY;
+    return pa - pb;
+  });
+  db.importedAlgorithms = collected.slice(0, 12);
+  if (db.importedAlgorithms.length > 0) {
+    db.save();
+    log(
+      `[跨运行导入·解法] 已从 ${cleanedDirs.length} 个历史目录导入 ${db.importedAlgorithms.length} 个不重复精英解法至 ${db.importedDir}`,
+    );
+  }
+  return { importedSolutions, importedAlgorithms: db.importedAlgorithms.length };
 }
 
 function clampInt(val: number, min: number, max: number): number {
@@ -229,19 +317,23 @@ function clampInt(val: number, min: number, max: number): number {
  */
 export function computeStageSchedule(
   wallBudgetSecs: number,
-  sprintRatio = 0.2,
+  sprintRatio = 0.12,
   timeoutScale = 1.0,
 ): StageSchedule {
   const w = Math.max(300, wallBudgetSecs);
   const scale = Math.max(0.5, Math.min(2.5, timeoutScale));
-  const minSprint = Math.min(180, Math.round(w * 0.2));
-  const sprintReserveSecs = clampInt(w * sprintRatio, minSprint, 14400); // 冲刺期封顶 4 小时
-  // 紧凑高信噪比阶段排期：压缩 0A/0B/Meta 冗余等待，在同样预算内换取更多有效演化代数（如 2h 跑满 3~4 代）
+  const minSprint = Math.min(180, Math.round(w * 0.12));
+  const sprintReserveSecs = clampInt(w * sprintRatio, minSprint, 14400); // 终局纯收割尾窗封顶 4 小时
+  // 紧凑高信噪比阶段排期：压缩 0A/0B/Meta 冗余等待，在同样预算内换取更多有效演化代数与波次收割
   const scoutTimeoutSecs = clampInt(w * 0.065 * scale, 360, 720); // 1h->6m, 2h->7.8m，封顶 12m
   const bootstrapTimeoutSecs = clampInt(w * 0.065 * scale, 360, 720); // 1h->6m, 2h->7.8m，封顶 12m
   const islandTimeoutSecs = clampInt(w * 0.105 * scale, 480, 1500); // 1h->8m, 2h->12.6m，封顶 25m
   const metaTimeoutSecs = clampInt(w * 0.055 * scale, 240, 600); // 1h->4m, 2h->6.6m，封顶 10m
   const synthesisTimeoutSecs = clampInt(w * 0.09 * scale, 420, 1200); // 1h->7m, 2h->10.8m，封顶 20m
+  const synthesisReserveSecs = clampInt(synthesisTimeoutSecs * 0.65, 360, synthesisTimeoutSecs);
+  // 每代验证后的自适应全核收割窗口：让新算法先跑满多核冷/热样本，连续破纪录时自动延长至 harvestMaxSecs
+  const harvestBaseSecs = clampInt(w * 0.025, 90, 240); // 1h->90s, 2h->3m, 4h+->4m
+  const harvestMaxSecs = clampInt(harvestBaseSecs * 2.2, 180, 540); // 1h->3.3m, 2h->6.6m, 4h+->9m
   // 官方主评测挡位 R_eval：默认 R0(1m)，总时长很长时按对数阶梯适当增长（>6h -> R1=2m, >24h -> R2=4m）
   const evalBudgetLevel = w <= 6 * 3600 ? 0 : w <= 24 * 3600 ? 1 : 2;
   const evalFullBudgetSecs = budgetLevelToSecs(evalBudgetLevel);
@@ -249,6 +341,9 @@ export function computeStageSchedule(
   return {
     wallBudgetSecs: w,
     sprintReserveSecs,
+    synthesisReserveSecs,
+    harvestBaseSecs,
+    harvestMaxSecs,
     scoutTimeoutSecs,
     bootstrapTimeoutSecs,
     islandTimeoutSecs,
@@ -344,8 +439,9 @@ export async function initOrResumeRun(
     opts.cores ?? opts.maxEvalConcurrency ?? problem.verifier.maxEvalConcurrency ?? 4,
   );
   const wallBudgetSecs = opts.wallBudgetSecs ?? (isSolution ? 3600 : undefined);
-  const sprintRatio = Math.min(0.5, Math.max(0.05, opts.sprintRatio ?? 0.2));
+  const sprintRatio = Math.min(0.5, Math.max(0.05, opts.sprintRatio ?? 0.12));
   const poolSize = Math.max(4, opts.poolSize ?? 24);
+  const importRuns = (opts.importRuns ?? []).map((s) => s.trim()).filter(Boolean);
   const allowMultithread = Boolean(opts.allowMultithread);
   const sched = isSolution ? computeStageSchedule(wallBudgetSecs ?? 3600, sprintRatio) : null;
 
@@ -381,9 +477,12 @@ export async function initOrResumeRun(
     cores,
     sprintRatio,
     poolSize,
+    importRuns: importRuns.length > 0 ? importRuns : undefined,
     allowMultithread,
     baselineOverride: opts.baselineOverride,
-    zeroBaseline: Boolean(opts.zeroBaseline || (!opts.baselineOverride && !problem.baselineFile)),
+    zeroBaseline: Boolean(
+      opts.zeroBaseline || (!opts.baselineOverride && !problem.baselineFile && importRuns.length === 0),
+    ),
     mode,
     numIslands,
     generations,
@@ -433,6 +532,10 @@ export async function initOrResumeRun(
   db.scoutCompleted = presetSpecs.length >= 2;
   db.bootstrapCompleted = false;
   db.save();
+
+  if (importRuns.length > 0) {
+    await importPriorRuns(db, importRuns, log);
+  }
 
   const evalLevelLabel = formatBudgetLevel(settings.evalBudgetLevel ?? 0);
   const budgetNote = isSolution
@@ -569,7 +672,56 @@ export function finishScout(db: IslandDB, log: (msg: string) => void = console.l
   return parsedSpecs;
 }
 
-/** 阶段 0B：规划零基线冷启动求解器（若已有基线文件且非 zeroBaseline，则返回 null，由 finishBootstrap 直接验证） */
+function makeEmptyIndividual(
+  init: Pick<
+    Individual,
+    "id" | "generation" | "islandIdx" | "islandSlug" | "role" | "codePath" | "agentName"
+  > &
+    Partial<Individual>,
+): Individual {
+  return {
+    parentIds: [],
+    migrantIds: [],
+    valid: false,
+    error: "",
+    algorithmName: "",
+    hypothesis: "",
+    keyMechanisms: [],
+    agentNotes: "",
+    primaryMetric: null,
+    metrics: {},
+    seedScores: {},
+    codeLines: 0,
+    diagnosticsSummary: "",
+    customDiagnostics: "",
+    evalJsonPath: "",
+    artifactPath: "",
+    createdAt: nowTimestamp(),
+    ...init,
+  };
+}
+
+/** 解析阶段 0B 可直接验证的外部/导入参考基线（若启用 zeroBaseline 则仅尊重显式 baselineOverride） */
+function resolveExternalBaseline(db: IslandDB): { codePath: string; label: string } | null {
+  if (db.config.baselineOverride) {
+    const p = path.resolve(db.problem.problemDir, db.config.baselineOverride);
+    if (fs.existsSync(p)) return { codePath: p, label: `预置基线 (${path.basename(p)})` };
+  }
+  if (db.config.zeroBaseline) return null;
+  if (db.problem.baselineFile && fs.existsSync(db.problem.baselineFile)) {
+    return {
+      codePath: db.problem.baselineFile,
+      label: `预置基线 (${path.basename(db.problem.baselineFile)})`,
+    };
+  }
+  const topImp = db.importedAlgorithms.find((a) => fs.existsSync(a.codePath));
+  if (topImp) {
+    return { codePath: topImp.codePath, label: `导入基线 (${topImp.originRun}/${topImp.originId})` };
+  }
+  return null;
+}
+
+/** 阶段 0B：规划零基线冷启动求解器（若已有外部/导入参考基线，则返回 null，由 finishBootstrap 直接验证） */
 export function planBootstrap(
   db: IslandDB,
   needsInlineJsonFn: (agentName: string) => boolean,
@@ -583,14 +735,9 @@ export function planBootstrap(
   ensureDir(baseDir);
   const baseCode = path.join(baseDir, db.problem.candidateFilename);
 
-  const externalBaseline = db.config.baselineOverride
-    ? path.resolve(db.problem.problemDir, db.config.baselineOverride)
-    : !db.config.zeroBaseline
-      ? db.problem.baselineFile
-      : undefined;
-
-  if (externalBaseline && fs.existsSync(externalBaseline)) {
-    log(`阶段 0B：检测到外部参考基线 ${externalBaseline}，跳过冷启动编写，直接进入官方验证。`);
+  const extBase = resolveExternalBaseline(db);
+  if (extBase) {
+    log(`阶段 0B：检测到参考基线 ${extBase.label}（${extBase.codePath}），跳过冷启动编写，直接进入官方验证。`);
     return null;
   }
 
@@ -663,15 +810,10 @@ export async function finishBootstrap(
   let agentNotes = "";
   let agentName = db.config.defaultAgent;
 
-  const externalBaseline = db.config.baselineOverride
-    ? path.resolve(problem.problemDir, db.config.baselineOverride)
-    : !db.config.zeroBaseline
-      ? problem.baselineFile
-      : undefined;
-
-  if (externalBaseline && fs.existsSync(externalBaseline)) {
-    fs.copyFileSync(externalBaseline, baseCode);
-    algoName = `预置基线 (${path.basename(externalBaseline)})`;
+  const extBase = resolveExternalBaseline(db);
+  if (extBase) {
+    fs.copyFileSync(extBase.codePath, baseCode);
+    algoName = extBase.label;
     agentName = "baseline";
   } else {
     const res = readJsonIfExists<Record<string, unknown>>(resultFile);
@@ -736,7 +878,7 @@ export async function finishBootstrap(
     fs.writeFileSync(path.join(baseDir, "custom_diagnose.txt"), `${customDiag}\n`, "utf-8");
   }
 
-  const baseInd: Individual = {
+  const baseInd = makeEmptyIndividual({
     id: "baseline",
     generation: 0,
     islandIdx: -1,
@@ -744,24 +886,12 @@ export async function finishBootstrap(
     role: "baseline",
     codePath: baseCode,
     agentName,
-    parentIds: [],
-    migrantIds: [],
-    valid: false,
-    error: "",
     algorithmName: algoName,
     hypothesis,
     keyMechanisms,
     agentNotes,
-    primaryMetric: null,
-    metrics: {},
-    seedScores: {},
-    codeLines: 0,
-    diagnosticsSummary: "",
-    customDiagnostics: "",
     evalJsonPath: fullJson,
-    artifactPath: "",
-    createdAt: nowTimestamp(),
-  };
+  });
 
   db.populateFromEvalReport(baseInd, baseRep, baseTxt, fullJson, artOut, customDiag);
   db.baselineId = baseInd.id;
@@ -830,32 +960,19 @@ export function planGeneration(
       resultFile,
     });
 
-    individuals.push({
-      id: indId,
-      generation: gen,
-      islandIdx: spec.idx,
-      islandSlug: spec.slug,
-      role: "island",
-      codePath: candPath,
-      agentName,
-      parentIds: parent ? [parent.id] : [],
-      migrantIds: migrant ? [migrant.id] : [],
-      valid: false,
-      error: "",
-      algorithmName: "",
-      hypothesis: "",
-      keyMechanisms: [],
-      agentNotes: "",
-      primaryMetric: null,
-      metrics: {},
-      seedScores: {},
-      codeLines: 0,
-      diagnosticsSummary: "",
-      customDiagnostics: "",
-      evalJsonPath: "",
-      artifactPath: "",
-      createdAt: nowTimestamp(),
-    });
+    individuals.push(
+      makeEmptyIndividual({
+        id: indId,
+        generation: gen,
+        islandIdx: spec.idx,
+        islandSlug: spec.slug,
+        role: "island",
+        codePath: candPath,
+        agentName,
+        parentIds: parent ? [parent.id] : [],
+        migrantIds: migrant ? [migrant.id] : [],
+      }),
+    );
   }
 
   const hasRefresh = db.specs.some((s) => s.mode === "refresh");
@@ -1109,27 +1226,58 @@ export function finishMetaDirector(
     db.stagnantStreak = nextStagnant;
   }
 
+  const forceWeakestRefresh = (specs: IslandSpec[]) => {
+    const ranked = [...specs].sort((a, b) => {
+      const ia = db.islandBest(a.idx);
+      const ib = db.islandBest(b.idx);
+      if (!ia && !ib) return 0;
+      if (!ia) return -1;
+      if (!ib) return 1;
+      return db.compareIndividuals(ib, ia);
+    });
+    for (const target of ranked.slice(0, Math.min(2, ranked.length))) {
+      target.mode = "refresh";
+      target.bornAtGen = gen;
+    }
+  };
+
   // 若还将继续下一代，按 Meta-Director 规划动态更新岛屿阵容
   if (finalDecision !== "stop_to_synthesis" && res && Array.isArray(res.next_islands)) {
     const usedSlugs = new Set<string>();
     const updatedSpecs: IslandSpec[] = [];
     let replacedCount = 0;
-
     const nextIslandsRaw = (res.next_islands as unknown[]).map((entry) =>
       entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined,
     );
+    const modeDefaults: Record<
+      string,
+      { mode: IslandSpec["mode"]; suffix?: string; mission?: string }
+    > = {
+      assign_breaker: {
+        mode: "breaker",
+        suffix: "深水破壁",
+        mission: "直击当前历史最优解残余冲突瓶颈，构建强力 --init 热启动定向破壁精修器",
+      },
+      assign_refine: {
+        mode: "refine",
+        suffix: "热启动精修",
+        mission: "强化 --init 精英解池深水热启动精修与长程收敛能力",
+      },
+      assign_simplify: {
+        mode: "simplify",
+        suffix: "精简消融",
+        mission: "执行配对 A/B 消融瘦身，删除低效冗余代码并压低方差",
+      },
+    };
 
     for (let slot = 0; slot < db.specs.length; slot++) {
       const oldSpec = db.specs[slot];
       const nextRaw =
         nextIslandsRaw.find((x) => x !== undefined && Number(x.idx) === slot) ?? nextIslandsRaw[slot];
-
       if (!nextRaw) {
-        const keptSlug = makeUniqueSlug(oldSpec.slug, usedSlugs);
-        updatedSpecs.push({ ...oldSpec, idx: slot, slug: keptSlug, mode: "deepen" });
+        updatedSpecs.push({ ...oldSpec, idx: slot, slug: makeUniqueSlug(oldSpec.slug, usedSlugs), mode: "deepen" });
         continue;
       }
-
       const action = String(nextRaw.action ?? "keep_deepen");
       if (action === "replace_with_new") {
         replacedCount += 1;
@@ -1138,13 +1286,9 @@ export function finishMetaDirector(
           retiredAtGen: gen,
           reason: String(nextRaw.retire_reason || "Meta-Director 范式换血淘汰"),
         });
-        const newSlug = makeUniqueSlug(
-          sanitizeSlug(String(nextRaw.slug ?? ""), `fresh_${gen}_${slot}`),
-          usedSlugs,
-        );
         updatedSpecs.push({
           idx: slot,
-          slug: newSlug,
+          slug: makeUniqueSlug(sanitizeSlug(String(nextRaw.slug ?? ""), `fresh_${gen}_${slot}`), usedSlugs),
           title: String(nextRaw.title || `换血新岛 ${slot}`),
           paradigm: String(nextRaw.paradigm || "全新正交范式"),
           mission: String(nextRaw.mission || "跳出旧模板，探索全新假说"),
@@ -1152,119 +1296,37 @@ export function finishMetaDirector(
           bornAtGen: gen,
           mode: "refresh",
         });
-      } else if (action === "assign_refine" || action === "assign_breaker") {
-        const keepSlug = makeUniqueSlug(
-          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
-          usedSlugs,
-        );
-        const modeVal = action === "assign_breaker" ? "breaker" : "refine";
-        const baseTitle = oldSpec.title.replace(/(?:（(?:深水破壁|热启动精修|精简消融)）)+$/g, "");
-        updatedSpecs.push({
-          idx: slot,
-          slug: keepSlug,
-          title: String(
-            nextRaw.title || `${baseTitle}（${modeVal === "breaker" ? "深水破壁" : "热启动精修"}）`,
-          ),
-          paradigm: String(nextRaw.paradigm || oldSpec.paradigm),
-          mission: String(
-            nextRaw.mission ||
-              (modeVal === "breaker"
-                ? "直击当前历史最优解残余冲突瓶颈，构建强力 --init 热启动定向破壁精修器"
-                : "强化 --init 精英解池深水热启动精修与长程收敛能力"),
-          ),
-          keyIdeas:
-            Array.isArray(nextRaw.key_ideas) && nextRaw.key_ideas.length > 0
-              ? nextRaw.key_ideas.map(String)
-              : oldSpec.keyIdeas,
-          bornAtGen: oldSpec.bornAtGen ?? 0,
-          mode: modeVal,
-        });
-      } else if (action === "assign_simplify") {
-        const keepSlug = makeUniqueSlug(
-          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
-          usedSlugs,
-        );
-        const baseTitle = oldSpec.title.replace(/(?:（(?:深水破壁|热启动精修|精简消融)）)+$/g, "");
-        updatedSpecs.push({
-          idx: slot,
-          slug: keepSlug,
-          title: String(nextRaw.title || `${baseTitle}（精简消融）`),
-          paradigm: String(nextRaw.paradigm || oldSpec.paradigm),
-          mission: String(nextRaw.mission || "执行配对 A/B 消融瘦身，删除低效冗余代码并压低方差"),
-          keyIdeas:
-            Array.isArray(nextRaw.key_ideas) && nextRaw.key_ideas.length > 0
-              ? nextRaw.key_ideas.map(String)
-              : oldSpec.keyIdeas,
-          bornAtGen: oldSpec.bornAtGen ?? 0,
-          mode: "simplify",
-        });
       } else {
-        const keepSlug = makeUniqueSlug(
-          sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug),
-          usedSlugs,
-        );
+        const meta = modeDefaults[action] ?? { mode: "deepen" as const };
+        const baseTitle = oldSpec.title.replace(/(?:（(?:深水破壁|热启动精修|精简消融)）)+$/g, "");
         updatedSpecs.push({
           idx: slot,
-          slug: keepSlug,
-          title: String(nextRaw.title || oldSpec.title),
+          slug: makeUniqueSlug(sanitizeSlug(String(nextRaw.slug || oldSpec.slug), oldSpec.slug), usedSlugs),
+          title: String(nextRaw.title || (meta.suffix ? `${baseTitle}（${meta.suffix}）` : oldSpec.title)),
           paradigm: String(nextRaw.paradigm || oldSpec.paradigm),
-          mission: String(nextRaw.mission || oldSpec.mission),
+          mission: String(nextRaw.mission || meta.mission || oldSpec.mission),
           keyIdeas:
             Array.isArray(nextRaw.key_ideas) && nextRaw.key_ideas.length > 0
               ? nextRaw.key_ideas.map(String)
               : oldSpec.keyIdeas,
           bornAtGen: oldSpec.bornAtGen ?? 0,
-          mode: "deepen",
+          mode: meta.mode,
         });
       }
     }
 
-    // 若已触发强制换血但 Meta-Director 未替换任何岛，自动将最弱的 2 个岛切为 refresh 模式兜底
     if (finalDecision === "refresh" && replacedCount === 0 && updatedSpecs.length >= 2) {
-      const ranked = [...updatedSpecs].sort((a, b) => {
-        const ia = db.islandBest(a.idx);
-        const ib = db.islandBest(b.idx);
-        if (!ia && !ib) return 0;
-        if (!ia) return -1;
-        if (!ib) return 1;
-        return db.compareIndividuals(ib, ia); // 最弱在前
-      });
-      for (const target of ranked.slice(0, Math.min(2, ranked.length))) {
-        target.mode = "refresh";
-        target.bornAtGen = gen;
-      }
+      forceWeakestRefresh(updatedSpecs);
     }
-
     db.specs = updatedSpecs;
   } else if (finalDecision !== "stop_to_synthesis") {
-    // 确定性兜底：当 Meta-Director 超时或未返回 next_islands 时，防止所有岛长期锁死在 explore 或持续膨胀
     const fallbackSpecs: IslandSpec[] = db.specs.map((oldSpec) => {
-      const latest = db
-        .islandHistory(oldSpec.idx)
-        .filter((x) => x.valid)
-        .slice(-1)[0];
-      const bloated = Boolean(latest && latest.codeLines > cfg.codeLineSoftLimit);
-      return {
-        ...oldSpec,
-        mode: bloated ? "simplify" : "deepen",
-      };
+      const latest = db.islandHistory(oldSpec.idx).filter((x) => x.valid).slice(-1)[0];
+      return { ...oldSpec, mode: latest && latest.codeLines > cfg.codeLineSoftLimit ? "simplify" : "deepen" };
     });
-
     if (finalDecision === "refresh" && fallbackSpecs.length >= 2) {
-      const ranked = [...fallbackSpecs].sort((a, b) => {
-        const ia = db.islandBest(a.idx);
-        const ib = db.islandBest(b.idx);
-        if (!ia && !ib) return 0;
-        if (!ia) return -1;
-        if (!ib) return 1;
-        return db.compareIndividuals(ib, ia);
-      });
-      for (const target of ranked.slice(0, Math.min(2, ranked.length))) {
-        target.mode = "refresh";
-        target.bornAtGen = gen;
-      }
+      forceWeakestRefresh(fallbackSpecs);
     } else if (cfg.goal === "solution" && fallbackSpecs.length >= 3) {
-      // solution 模式下若缺失 Meta 调度，保留最佳冷启动岛继续 deepen/simplify，并自动分配 breaker + refine 攻坚
       const bestChamp = db.globalBest();
       const nonChamp = fallbackSpecs.filter((s) => !bestChamp || s.idx !== bestChamp.islandIdx);
       if (nonChamp.length >= 1) nonChamp[0].mode = "breaker";
@@ -1370,32 +1432,19 @@ export function planSynthesis(
       resultFile,
     });
 
-    individuals.push({
-      id: indId,
-      generation: db.completedGenerations + 1,
-      islandIdx: 100 + vIdx,
-      islandSlug: sp.slug,
-      role: "synthesis",
-      codePath: candPath,
-      agentName: synthAgent,
-      parentIds: [donors[0].id],
-      migrantIds: donors.slice(1).map((d) => d.id),
-      valid: false,
-      error: "",
-      algorithmName: "",
-      hypothesis: "",
-      keyMechanisms: [],
-      agentNotes: "",
-      primaryMetric: null,
-      metrics: {},
-      seedScores: {},
-      codeLines: 0,
-      diagnosticsSummary: "",
-      customDiagnostics: "",
-      evalJsonPath: "",
-      artifactPath: "",
-      createdAt: nowTimestamp(),
-    });
+    individuals.push(
+      makeEmptyIndividual({
+        id: indId,
+        generation: db.completedGenerations + 1,
+        islandIdx: 100 + vIdx,
+        islandSlug: sp.slug,
+        role: "synthesis",
+        codePath: candPath,
+        agentName: synthAgent,
+        parentIds: [donors[0].id],
+        migrantIds: donors.slice(1).map((d) => d.id),
+      }),
+    );
   });
 
   const batch: PlannedBatch = {
@@ -1529,6 +1578,40 @@ function mapIslandModeToFoundryRole(mode?: IslandSpec["mode"]): FoundryAlgoRole 
   return "general";
 }
 
+async function registerIndToFoundry(
+  foundry: SolutionFoundry,
+  db: IslandDB,
+  ind: Individual,
+  roleOverride?: FoundryAlgoRole,
+): Promise<boolean> {
+  const spec = db.specs.find((s) => s.idx === ind.islandIdx);
+  return foundry.registerAlgorithm({
+    id: ind.id,
+    name: ind.algorithmName || ind.islandSlug,
+    codePath: ind.codePath,
+    role: roleOverride ?? mapIslandModeToFoundryRole(spec?.mode),
+    evalScalingGain2x: ind.scalingGain2x ?? null,
+  });
+}
+
+async function registerImportedToFoundry(
+  foundry: SolutionFoundry,
+  db: IslandDB,
+  registeredSig?: Map<string, string>,
+): Promise<void> {
+  for (const imp of db.importedAlgorithms) {
+    const sig = `imp|${imp.codePath}`;
+    if (registeredSig?.get(imp.id) === sig) continue;
+    const ok = await foundry.registerAlgorithm({
+      id: imp.id,
+      name: `[导入] ${imp.algorithmName}`,
+      codePath: imp.codePath,
+      role: "general",
+    });
+    if (ok) registeredSig?.set(imp.id, sig);
+  }
+}
+
 /** 在单批 Agent 任务上叠加单批上限，防止个别 Agent 陷入长循环拖慢整场总预算 */
 function createBatchSignal(
   parent: AbortSignal,
@@ -1617,14 +1700,14 @@ export async function runEvolutionWithCLI(
   };
 
   const cores = Math.max(1, db.config.cores);
-  const reserveCores = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
-  const bgCores = Math.max(1, cores - reserveCores);
-  const evalCores = Math.max(1, Math.min(4, Math.floor(cores / 3)));
+  // 第一性原理核分配：Agent 推理几乎零 CPU，默认仅留 1 核给系统响应与偶发 7.5s 快速自测；验证期由工厂软让核至 0 核、验证用单一 Semaphore(cores) 满载不争抢
+  const bgCores = cores >= 4 ? cores - 1 : cores;
+  const evalCores = cores;
 
   const evalLevel = db.config.evalBudgetLevel ?? solSched?.evalBudgetLevel ?? 0;
   log(
     isSolution && solSched
-      ? `[动态阶段排期] 总预算=${formatDurationSecs(wallBudgetSecs ?? 3600)}（scale=${timeoutScale}）| 0A=${formatDurationSecs(solSched.scoutTimeoutSecs)}, 0B=${formatDurationSecs(solSched.bootstrapTimeoutSecs)}, 单代=${formatDurationSecs(solSched.islandTimeoutSecs)}, Meta=${formatDurationSecs(solSched.metaTimeoutSecs)}, 全核冲刺=${formatDurationSecs(sprintReserveSecs)}, 主评测=${formatBudgetLevel(evalLevel)}（工厂按统一 R0=1m 阶梯动态 ×2 / ÷2）`
+      ? `[动态阶段排期] 总预算=${formatDurationSecs(wallBudgetSecs ?? 3600)}（scale=${timeoutScale}）| 0A=${formatDurationSecs(solSched.scoutTimeoutSecs)}, 0B=${formatDurationSecs(solSched.bootstrapTimeoutSecs)}, 单代=${formatDurationSecs(solSched.islandTimeoutSecs)}, 收割=${formatDurationSecs(solSched.harvestBaseSecs)}..${formatDurationSecs(solSched.harvestMaxSecs)}, Meta=${formatDurationSecs(solSched.metaTimeoutSecs)}, 终局尾窗=${formatDurationSecs(sprintReserveSecs)}, 主评测=${formatBudgetLevel(evalLevel)}（后台=${bgCores}/${cores}核，冷热独立 ×2/÷2 阶梯）`
       : `[算法演化时间护栏] scale=${timeoutScale}${wallBudgetSecs ? ` | 总墙钟=${formatDurationSecs(wallBudgetSecs)}` : ""} | 主评测=${formatBudgetLevel(evalLevel)} | 0A=${formatDurationSecs(stageBudgets.scoutTimeoutSecs)}, 0B=${formatDurationSecs(stageBudgets.bootstrapTimeoutSecs)}, 单代=${formatDurationSecs(stageBudgets.islandTimeoutSecs)}, Meta=${formatDurationSecs(stageBudgets.metaTimeoutSecs)}, 融合=${formatDurationSecs(stageBudgets.synthesisTimeoutSecs)}`,
   );
 
@@ -1678,22 +1761,13 @@ export async function runEvolutionWithCLI(
     };
   };
 
-  // 断点续跑时先将历史有效算法重新注入多核工厂
+  // 启动时立即将导入的历史精英解法与已有组合注入多核工厂（t=0 即刻启动 C-1 核协同求解）
   if (foundry) {
-    const existingValids = db.validIndividuals();
-    for (const ind of existingValids.slice(0, 12)) {
-      const spec = db.specs.find((s) => s.idx === ind.islandIdx);
-      await foundry.registerAlgorithm({
-        id: ind.id,
-        name: ind.algorithmName || ind.islandSlug,
-        codePath: ind.codePath,
-        role: mapIslandModeToFoundryRole(spec?.mode),
-        evalStagnationRate: ind.metrics.stagnant_fraction,
-        evalWarmDelta: ind.warmDelta ?? null,
-        evalWarmMidDelta: ind.warmMidDelta ?? null,
-        evalScalingGain2x: ind.scalingGain2x ?? null,
-      });
+    await registerImportedToFoundry(foundry, db);
+    for (const ind of db.selectPortfolioIndividuals(16)) {
+      await registerIndToFoundry(foundry, db, ind);
     }
+    foundry.setChampionAlgorithm(db.globalBest()?.id ?? null);
     if (foundry.algorithmCount > 0) await foundry.start();
   }
 
@@ -1778,16 +1852,8 @@ export async function runEvolutionWithCLI(
       });
       if (baseInd.valid) {
         if (foundry) {
-          await foundry.registerAlgorithm({
-            id: baseInd.id,
-            name: baseInd.algorithmName || "baseline",
-            codePath: baseInd.codePath,
-            role: "general",
-            evalStagnationRate: baseInd.metrics.stagnant_fraction,
-            evalWarmDelta: baseInd.warmDelta ?? null,
-            evalScalingGain2x: baseInd.scalingGain2x ?? null,
-          });
-          await foundry.start();
+          await registerIndToFoundry(foundry, db, baseInd, "general");
+          if (!foundry.isRunning) await foundry.start();
         }
         break;
       }
@@ -1884,21 +1950,47 @@ export async function runEvolutionWithCLI(
               if (streamedIds.has(ind.id)) foundry.unregisterAlgorithm(ind.id);
               continue;
             }
-            const spec = db.specs.find((s) => s.idx === ind.islandIdx);
-            await foundry.registerAlgorithm({
-              id: ind.id,
-              name: ind.algorithmName || ind.islandSlug,
-              codePath: ind.codePath,
-              role: mapIslandModeToFoundryRole(spec?.mode),
-              evalStagnationRate: ind.metrics.stagnant_fraction,
-              evalWarmDelta: ind.warmDelta ?? null,
-              evalWarmMidDelta: ind.warmMidDelta ?? null,
-              evalScalingGain2x: ind.scalingGain2x ?? null,
-            });
+            await registerIndToFoundry(foundry, db, ind);
           }
           foundry.setChampionAlgorithm(db.globalBest()?.id ?? null);
           if (!foundry.isRunning && foundry.algorithmCount > 0) await foundry.start();
-          else if (foundry.isRunning) foundry.setTargetCores(bgCores, false);
+
+          // 波次自适应全核收割窗口：释放全部 cores 核让刚验证通过的新代算法实打实产出冷/热样本与破纪录；
+          // 连续破纪录时自动延长（上限 harvestMaxSecs），随后将实测极值回写 db，再交给 Meta-Director 反思！
+          const harvestBase = solSched?.harvestBaseSecs ?? 120;
+          const harvestMax = solSched?.harvestMaxSecs ?? 300;
+          const availForHarvest = Math.floor(secsBeforeEvoCutoff() - 120);
+          if (pool && availForHarvest >= 45 && foundry.isRunning) {
+            const capSecs = Math.min(harvestMax, availForHarvest);
+            const initSecs = Math.min(harvestBase, capSecs);
+            foundry.setTargetCores(cores, false);
+            const hStartMs = Date.now();
+            let hEndMs = hStartMs + initSecs * 1000;
+            const hHardEndMs = hStartMs + capSecs * 1000;
+            let lastSeenBest = pool.bestObjective;
+            log(
+              `  [波次收割] 全核（${cores}/${cores}）消化第 ${gen} 代新算法（基础 ${formatDurationSecs(initSecs)}，破纪录自动延至上限 ${formatDurationSecs(capSecs)} | 当前最优=${lastSeenBest ?? "-"}）...`,
+            );
+            while (Date.now() < hEndMs && !evoAbort.signal.aborted && remainingWallSecs() > 30) {
+              await new Promise((r) => setTimeout(r, 3000));
+              if (pool.bestObjective !== lastSeenBest) {
+                lastSeenBest = pool.bestObjective;
+                const extended = Math.min(hHardEndMs, Date.now() + 90_000);
+                if (extended > hEndMs) {
+                  hEndMs = extended;
+                  log(
+                    `  [波次收割延展] 捕获新历史最优 ${lastSeenBest}，延长全核收割窗口（剩余 ${formatDurationSecs((hEndMs - Date.now()) / 1000)}）`,
+                  );
+                }
+              }
+            }
+            db.syncFoundryStats(foundry.getSummary());
+            db.save();
+            db.writeMarkdownReport();
+            foundry.setTargetCores(bgCores, false);
+          } else if (foundry.isRunning) {
+            foundry.setTargetCores(bgCores, false);
+          }
         }
 
         if (evoAbort.signal.aborted || secsBeforeEvoCutoff() < 150) break;
@@ -1961,18 +2053,8 @@ export async function runEvolutionWithCLI(
             signal: isSolution ? undefined : evoAbort.signal,
           });
           if (foundry) {
-            const synthValids = Object.values(db.individuals).filter((i) => i.role === "synthesis" && i.valid);
-            for (const ind of synthValids) {
-              await foundry.registerAlgorithm({
-                id: ind.id,
-                name: ind.algorithmName || ind.islandSlug,
-                codePath: ind.codePath,
-                role: "refine",
-                evalStagnationRate: ind.metrics.stagnant_fraction,
-                evalWarmDelta: ind.warmDelta ?? null,
-                evalWarmMidDelta: ind.warmMidDelta ?? null,
-                evalScalingGain2x: ind.scalingGain2x ?? null,
-              });
+            for (const ind of Object.values(db.individuals).filter((i) => i.role === "synthesis" && i.valid)) {
+              await registerIndToFoundry(foundry, db, ind, "refine");
             }
             foundry.setChampionAlgorithm(db.globalBest()?.id ?? null);
           }
@@ -2059,44 +2141,38 @@ export async function runStandaloneSolve(opts: {
   ensureDir(outDir);
 
   const algoInputs: Array<{ id: string; name: string; codePath: string; role: FoundryAlgoRole }> = [];
-  const seenPaths = new Set<string>();
+  const seenHashes = new Set<string>();
+  const addAlgoFile = (id: string, name: string, filePath: string, role: FoundryAlgoRole) => {
+    const p = path.resolve(filePath);
+    if (!fs.existsSync(p)) return;
+    const h = sha256Hex(fs.readFileSync(p, "utf-8"));
+    if (seenHashes.has(h)) return;
+    seenHashes.add(h);
+    algoInputs.push({ id, name, codePath: p, role });
+  };
 
   for (let i = 0; i < opts.algorithmPaths.length; i++) {
     const p = path.resolve(opts.algorithmPaths[i]);
-    if (!fs.existsSync(p) || seenPaths.has(p)) continue;
-    seenPaths.add(p);
-    algoInputs.push({
-      id: `algo_${i}_${path.basename(p, path.extname(p))}`,
-      name: path.basename(p),
-      codePath: p,
-      role: "general",
-    });
+    addAlgoFile(`algo_${i}_${path.basename(p, path.extname(p))}`, path.basename(p), p, "general");
   }
 
   const initPaths = [...(opts.initSolutionPaths ?? [])];
   if (opts.fromRunDir) {
-    const fromDir = path.resolve(opts.fromRunDir);
-    if (fs.existsSync(path.join(fromDir, "state.json"))) {
-      const prevDb = IslandDB.load(fromDir, opts.problem);
-      for (const ind of prevDb.validIndividuals().slice(0, 12)) {
-        const p = path.resolve(ind.codePath);
-        if (!fs.existsSync(p) || seenPaths.has(p)) continue;
-        seenPaths.add(p);
-        const spec = prevDb.specs.find((s) => s.idx === ind.islandIdx);
-        algoInputs.push({
-          id: ind.id,
-          name: ind.algorithmName || ind.islandSlug,
-          codePath: p,
-          role: mapIslandModeToFoundryRole(spec?.mode),
-        });
-      }
-      const prevPool = readJsonIfExists<SolutionPoolState>(path.join(fromDir, "solutions", "pool.json"));
-      if (prevPool) {
-        for (const s of prevPool.solutions.slice(0, 8)) {
-          if (fs.existsSync(s.filePath)) initPaths.push(s.filePath);
+    const fromDirs = opts.fromRunDir.split(",").map((s) => s.trim()).filter(Boolean).map((d) => path.resolve(d));
+    for (let rIdx = 0; rIdx < fromDirs.length; rIdx++) {
+      const fromDir = fromDirs[rIdx];
+      const prefix = fromDirs.length > 1 ? `r${rIdx + 1}_` : "";
+      if (fs.existsSync(path.join(fromDir, "state.json"))) {
+        const prevDb = IslandDB.load(fromDir, opts.problem);
+        const fStats = readJsonIfExists<FoundrySummary>(path.join(fromDir, "foundry", "foundry_stats.json"));
+        if (fStats) prevDb.syncFoundryStats(fStats);
+        for (const ind of prevDb.selectPortfolioIndividuals(10)) {
+          const spec = prevDb.specs.find((s) => s.idx === ind.islandIdx);
+          addAlgoFile(`${prefix}${ind.id}`, ind.algorithmName || ind.islandSlug, ind.codePath, mapIslandModeToFoundryRole(spec?.mode));
         }
       }
     }
+    initPaths.push(...collectSolutionFilesFromSources(fromDirs));
   }
 
   if (algoInputs.length === 0) {
@@ -2199,6 +2275,7 @@ export interface FoundryDaemonStatus {
   pid: number;
   alive: boolean;
   updatedAtMs: number;
+  activeWorkers?: number;
   algorithmCount: number;
   statsForPrompt: string;
   summary: FoundrySummary;
@@ -2271,6 +2348,9 @@ export async function buildStepLiveContext(db: IslandDB): Promise<SolutionLiveCo
   const bestSol = pool.bestSolution();
   const bestDiag = bestSol ? await runCustomDiagnoseTool(db, bestSol.filePath) : "";
   const daemonSt = readJsonIfExists<FoundryDaemonStatus>(getFoundryDaemonPaths(db.runDir).statusPath);
+  if (daemonSt?.summary) {
+    db.syncFoundryStats(daemonSt.summary);
+  }
 
   return {
     poolSummary: pool.formatSummary(elapsedWallSecs, 5),
@@ -2284,6 +2364,89 @@ export async function buildStepLiveContext(db: IslandDB): Promise<SolutionLiveCo
   };
 }
 
+/**
+ * 面向外部编排器（antigravity/workflow.py）的自适应全核波次收割窗口：
+ * - 拉满全核消化刚验证通过的新代算法，同步清空 inboxDir，并在持续刷新最优解时动态延展窗口；
+ * - 收割结束时将最新多核实测极值回写到 state.json，确保紧接着运行的 Meta-Director 掌握真实跨尺度曲线与最深解解剖。
+ */
+export async function runStepHarvest(
+  db: IslandDB,
+  opts: { baseSecs: number; maxSecs: number; bgCores: number },
+  log: (msg: string) => void = console.error,
+): Promise<{ elapsedSecs: number; bestObjective: number | null; improvements: number }> {
+  const { inboxDir, statusPath } = getFoundryDaemonPaths(db.runDir);
+  const poolPath = path.join(db.runDir, "solutions", "pool.json");
+  const cores = Math.max(1, db.config.cores);
+  const baseSecs = Math.max(15, Math.round(opts.baseSecs));
+  const maxSecs = Math.max(baseSecs, Math.round(opts.maxSecs));
+
+  // 先确保 daemon 同步最新 db 并全核投入收割（非冲刺探索态，保证新算法获得试用机会与跨尺度上探）
+  updateFoundryDaemonCommand(db.runDir, {
+    targetCores: cores,
+    sprintMode: false,
+    bumpSyncDb: true,
+  });
+
+  const readBest = (): number | null => {
+    const p = readJsonIfExists<SolutionPoolState>(poolPath);
+    return typeof p?.bestObjective === "number" ? p.bestObjective : null;
+  };
+  const inboxPending = (): boolean => {
+    try {
+      return fs.existsSync(inboxDir) && fs.readdirSync(inboxDir).some((f) => f.startsWith("admit_"));
+    } catch {
+      return false;
+    }
+  };
+
+  const t0 = Date.now();
+  let endMs = t0 + baseSecs * 1000;
+  const hardEndMs = t0 + maxSecs * 1000;
+  let lastBest = readBest();
+  let improvements = 0;
+
+  log(
+    `  [波次收割] 全核（${cores}/${cores}）消化新代算法（基础 ${formatDurationSecs(baseSecs)}，破纪录自动延至上限 ${formatDurationSecs(maxSecs)} | 起始最优=${lastBest ?? "-"}）...`,
+  );
+
+  while (Date.now() < endMs || (inboxPending() && Date.now() < hardEndMs + 10_000)) {
+    const deadlineAtMs = db.deadlineAtMs;
+    if (deadlineAtMs && deadlineAtMs - Date.now() <= 25_000) break;
+    await new Promise((r) => setTimeout(r, 3000));
+    const curBest = readBest();
+    if (curBest !== null && curBest !== lastBest) {
+      const better =
+        lastBest === null ||
+        (db.problem.objective.direction === "minimize" ? curBest < lastBest : curBest > lastBest);
+      lastBest = curBest;
+      if (better) {
+        improvements += 1;
+        const extended = Math.min(hardEndMs, Date.now() + 90_000);
+        if (extended > endMs) {
+          endMs = extended;
+          log(
+            `  [波次收割延展] 捕获新历史最优 ${curBest}，延长全核收割窗口（剩余 ${formatDurationSecs((endMs - Date.now()) / 1000)}）`,
+          );
+        }
+      }
+    }
+  }
+
+  // 收割结束后将核数平稳切回 bgCores，并将最新 Foundry 实测战绩回写至 state.json
+  updateFoundryDaemonCommand(db.runDir, { targetCores: opts.bgCores, sprintMode: false });
+  const daemonSt = readJsonIfExists<FoundryDaemonStatus>(statusPath);
+  if (daemonSt?.summary) {
+    db.syncFoundryStats(daemonSt.summary);
+    db.save();
+    db.writeMarkdownReport();
+  }
+  const elapsedSecs = Math.round((Date.now() - t0) / 100) / 10;
+  log(
+    `  [波次收割完成] 耗时 ${formatDurationSecs(elapsedSecs)} | 期间破纪录 ${improvements} 次 | 当前最优=${lastBest ?? "-"}`,
+  );
+  return { elapsedSecs, bestObjective: lastBest, improvements };
+}
+
 /** 面向外部编排器的独立常驻多核解池工厂守护进程（唯一主写者，负责 inbox 消费、热注册、动态调核与冲刺收尾） */
 export async function runFoundryDaemon(
   db: IslandDB,
@@ -2295,8 +2458,7 @@ export async function runFoundryDaemon(
   const sched = computeStageSchedule(wallBudgetSecs, db.config.sprintRatio, timeoutScale);
   const startedAtMs = db.startedAtMs ?? Date.now();
   const deadlineAtMs = db.deadlineAtMs ?? startedAtMs + wallBudgetSecs * 1000;
-  const reserveCores = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
-  const bgCores = Math.max(1, cores - reserveCores);
+  const bgCores = cores >= 4 ? cores - 1 : cores;
 
   const { foundryDir, inboxDir, cmdPath, statusPath } = getFoundryDaemonPaths(db.runDir);
   ensureDir(foundryDir);
@@ -2335,27 +2497,17 @@ export async function runFoundryDaemon(
   const syncFromDiskDb = async () => {
     try {
       const freshDb = IslandDB.load(db.runDir, db.problem);
-      const validIds = new Set<string>();
-      for (const ind of freshDb.validIndividuals().slice(0, 16)) {
-        validIds.add(ind.id);
+      await registerImportedToFoundry(foundry, freshDb, registeredDbSig);
+      for (const ind of freshDb.selectPortfolioIndividuals(16)) {
         const spec = freshDb.specs.find((s) => s.idx === ind.islandIdx);
         const role = mapIslandModeToFoundryRole(spec?.mode);
-        const sig = `${ind.codePath}|${role}|${ind.metrics.stagnant_fraction ?? ""}|${ind.warmDelta ?? ""}|${ind.warmMidDelta ?? ""}|${ind.scalingGain2x ?? ""}`;
+        const sig = `${ind.codePath}|${role}|${ind.scalingGain2x ?? ""}`;
         if (registeredDbSig.get(ind.id) === sig) continue;
-        const ok = await foundry.registerAlgorithm({
-          id: ind.id,
-          name: ind.algorithmName || ind.islandSlug,
-          codePath: ind.codePath,
-          role,
-          evalStagnationRate: ind.metrics.stagnant_fraction,
-          evalWarmDelta: ind.warmDelta ?? null,
-          evalWarmMidDelta: ind.warmMidDelta ?? null,
-          evalScalingGain2x: ind.scalingGain2x ?? null,
-        });
-        if (ok) {
-          registeredDbSig.set(ind.id, sig);
-          if (!foundry.isRunning) await foundry.start();
-        }
+        const ok = await registerIndToFoundry(foundry, freshDb, ind, role);
+        if (ok) registeredDbSig.set(ind.id, sig);
+      }
+      if (!foundry.isRunning && foundry.algorithmCount > 0) {
+        await foundry.start();
       }
       foundry.setChampionAlgorithm(freshDb.globalBest()?.id ?? null);
       // 剔除流式注入后未通过官方验证的算法
@@ -2377,6 +2529,7 @@ export async function runFoundryDaemon(
       pid: process.pid,
       alive,
       updatedAtMs: Date.now(),
+      activeWorkers: foundry.activeWorkerCount,
       algorithmCount: foundry.algorithmCount,
       statsForPrompt: foundry.formatStatsForPrompt(),
       summary,
@@ -2416,7 +2569,7 @@ export async function runFoundryDaemon(
           await syncFromDiskDb();
         }
         const desiredCores =
-          typeof cmd.targetCores === "number" && cmd.targetCores >= 1
+          typeof cmd.targetCores === "number" && cmd.targetCores >= 0
             ? Math.min(cores, Math.round(cmd.targetCores))
             : lastTargetCores;
         const desiredSprint = Boolean(cmd.sprintMode);

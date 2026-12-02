@@ -213,6 +213,11 @@ if RAW_ARGS.get("sprint_ratio") is not None:
     init_args.extend(["--sprint-ratio", str(RAW_ARGS["sprint_ratio"])])
 if RAW_ARGS.get("pool_size") is not None:
     init_args.extend(["--pool-size", str(RAW_ARGS["pool_size"])])
+if RAW_ARGS.get("import_runs"):
+    imp_val = RAW_ARGS["import_runs"]
+    imp_str = ",".join(str(x) for x in imp_val) if isinstance(imp_val, list) else str(imp_val)
+    if imp_str.strip():
+        init_args.extend(["--import-runs", imp_str])
 if RAW_ARGS.get("allow_multithread") is True:
     init_args.append("--allow-multithread")
 if RAW_ARGS.get("mode"):
@@ -354,29 +359,65 @@ final_info: dict[str, Any] = {}
 
 try:
     # -----------------------------------------------------------------------
-    # Phase 0A: Scout 自主问题侦察（若未完成）
+    # Phase 0A: Scout 自主问题侦察（若未完成；带交付物门禁短重试）
     # -----------------------------------------------------------------------
     if not init_info.get("scoutCompleted") and secs_before_evo_cutoff() > 90:
-        scout_cap = cap_stage_budget(
-            SCHED.get("scoutTimeoutSecs", 780),
-            fraction_of_remaining=0.45 if IS_SOLUTION else 1.0,
-        )
-        scout_plan = await run_ts_step(
-            "plan-scout",
-            "--run-dir",
-            RUN_DIR,
-            "--stage-budget",
-            str(scout_cap),
-            "--timeout-scale",
-            str(TIMEOUT_SCALE),
-        )
-        if scout_plan.get("tasks"):
-            phase(f"{scout_plan['phaseLabel']}（时间上限 {_fmt_secs(scout_cap)}）")
+        scout_retry_hint = ""
+        ran_scout = False
+        for attempt in range(1, 3):
+            if secs_before_evo_cutoff() <= 90:
+                break
+            base_scout_cap = cap_stage_budget(
+                SCHED.get("scoutTimeoutSecs", 720),
+                fraction_of_remaining=0.45 if IS_SOLUTION else 1.0,
+            )
+            scout_cap = (
+                base_scout_cap
+                if attempt == 1
+                else min(360, max(120, round(base_scout_cap * 0.55)))
+            )
+            scout_args = [
+                "plan-scout",
+                "--run-dir",
+                RUN_DIR,
+                "--stage-budget",
+                str(scout_cap),
+                "--timeout-scale",
+                str(TIMEOUT_SCALE),
+            ]
+            if scout_retry_hint:
+                scout_args.extend(["--retry-hint", scout_retry_hint])
+            scout_plan = await run_ts_step(*scout_args)
+            if not scout_plan.get("tasks"):
+                break
+            ran_scout = True
+            suffix = "（交付物补齐重试）" if attempt > 1 else ""
+            phase(f"{scout_plan['phaseLabel']}{suffix}（时间上限 {_fmt_secs(scout_cap)}）")
             await execute_planned_tasks(
                 scout_plan["tasks"],
                 use_model=META_MODEL,
                 timeout_secs=float(scout_cap),
             )
+            insights_ok = (Path(RUN_DIR) / "knowledge" / "insights.md").exists()
+            scout_json_path = Path(RUN_DIR) / "scout" / "scout_result.json"
+            islands_ok = False
+            if scout_json_path.exists():
+                try:
+                    raw_sc = json.loads(scout_json_path.read_text(encoding="utf-8"))
+                    islands_ok = isinstance(raw_sc.get("islands"), list) and len(raw_sc["islands"]) >= 2
+                except Exception:
+                    islands_ok = False
+            if insights_ok and islands_ok:
+                break
+            missing = []
+            if not insights_ok:
+                missing.append(f"活体笔记 {Path(RUN_DIR) / 'knowledge' / 'insights.md'}")
+            if not islands_ok:
+                missing.append("有效 islands 列表（scout_result.json）")
+            scout_retry_hint = "、".join(missing)
+            if attempt < 2 and secs_before_evo_cutoff() > 240:
+                log(f"[Phase 0A 门禁] 第 1 次侦察缺少 {scout_retry_hint}，自动发起短时补齐重试...")
+        if ran_scout:
             await run_ts_step("finish-scout", "--run-dir", RUN_DIR)
 
     # -----------------------------------------------------------------------
@@ -427,8 +468,17 @@ try:
                 log(f"[Phase 0B 门禁] 第 {attempt} 次基线未通过（{retry_hint[:120]}），自动发起重试...")
 
     # -----------------------------------------------------------------------
-    # Phases 1..M: 动态多岛演化 + 每代 Meta-Director 元反思与自适应收敛
+    # Phases 1..M: 动态多岛演化 + 官方零过载验证 + 波次自适应全核收割 + Meta-Director
     # -----------------------------------------------------------------------
+    min_synth_secs = max(300, int(SCHED.get("synthesisTimeoutSecs", 900) * 0.4))
+    synth_reserve_secs = (
+        int(SCHED.get("synthesisReserveSecs", max(min_synth_secs + 60, int(SCHED.get("synthesisTimeoutSecs", 900) * 0.65))))
+        if init_info.get("includeSynthesisPhase")
+        else 0
+    )
+    harvest_base_secs = int(SCHED.get("harvestBaseSecs", 120))
+    harvest_max_secs = int(SCHED.get("harvestMaxSecs", 300))
+
     if not init_info.get("stoppedEarly"):
         cap = (
             int(init_info["generations"])
@@ -436,10 +486,22 @@ try:
             else int(init_info["maxGenerations"])
         )
         min_gen_secs = max(360, int(SCHED.get("islandTimeoutSecs", 900) * 0.5))
-        for gen in range(int(init_info["completedGenerations"]) + 1, cap + 1):
+        completed_gens = int(init_info["completedGenerations"])
+        min_gens_before_synth_reserve = 3 if IS_SOLUTION else 2
+        for gen in range(completed_gens + 1, cap + 1):
             if secs_before_evo_cutoff() < min_gen_secs:
                 log(
-                    f"[总控] 距演化截止/冲刺窗口不足 {_fmt_secs(min_gen_secs)}（剩余 {_fmt_secs(remaining_wall_secs())}），跳过新代派发以避免碎片时间浪费。"
+                    f"[总控] 距演化截止/尾窗不足 {_fmt_secs(min_gen_secs)}（剩余 {_fmt_secs(remaining_wall_secs())}），跳过新代派发以避免碎片时间浪费。"
+                )
+                break
+            if (
+                synth_reserve_secs > 0
+                and not init_info.get("synthesisCompleted")
+                and completed_gens >= min_gens_before_synth_reserve
+                and secs_before_evo_cutoff() < min_gen_secs + synth_reserve_secs
+            ):
+                log(
+                    f"[总控] 距演化截止剩余 {_fmt_secs(secs_before_evo_cutoff())}，优先保留时间窗给跨岛终极融合后再进入全核终局收割。"
                 )
                 break
 
@@ -498,22 +560,48 @@ try:
             if remaining_wall_secs() <= 25:
                 break
 
+            # 验证期工厂软让核至 0（不强杀在途任务），由官方验证单一 Semaphore(CORES) 独占满载，杜绝 CPU 争抢失真
             if IS_SOLUTION:
-                await run_ts_step(
-                    "foundry-control",
-                    "--run-dir",
-                    RUN_DIR,
-                    "--cores",
-                    str(max(1, BG_CORES - EVAL_CORES)),
-                )
+                await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", "0")
             fin_gen_args = ["finish-gen", "--run-dir", RUN_DIR, "--gen", str(gen)]
-            if IS_SOLUTION:
-                fin_gen_args.extend(["--seed-concurrency", str(min(3, EVAL_CORES))])
             last_summary = await run_ts_step(*fin_gen_args)
-            if IS_SOLUTION:
-                await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", str(BG_CORES))
+            completed_gens = max(completed_gens, gen)
 
-            if secs_before_evo_cutoff() < 90:
+            # 波次自适应全核收割：释放全部 CORES 核消化新代算法并同步清空 inbox，再交给 Meta-Director 反思
+            if IS_SOLUTION:
+                avail_harvest = int(secs_before_evo_cutoff() - 120)
+                if avail_harvest >= 45:
+                    h_cap = min(harvest_max_secs, avail_harvest)
+                    h_base = min(harvest_base_secs, h_cap)
+                    phase(f"第 {gen} 代波次全核收割（{CORES}/{CORES} 核 | {_fmt_secs(h_base)}..{_fmt_secs(h_cap)}）")
+                    await run_ts_step(
+                        "harvest",
+                        "--run-dir",
+                        RUN_DIR,
+                        "--base-secs",
+                        str(h_base),
+                        "--max-secs",
+                        str(h_cap),
+                        "--bg-cores",
+                        str(BG_CORES),
+                    )
+                else:
+                    await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", str(BG_CORES))
+
+            if secs_before_evo_cutoff() < 150:
+                break
+
+            meta_floor_secs = min(SCHED.get("metaTimeoutSecs", 480), 240)
+            can_still_run_next_gen = gen < cap and secs_before_evo_cutoff() >= min_gen_secs + synth_reserve_secs + meta_floor_secs
+            if (
+                synth_reserve_secs > 0
+                and not init_info.get("synthesisCompleted")
+                and completed_gens >= min_gens_before_synth_reserve
+                and not can_still_run_next_gen
+            ):
+                log(
+                    f"[总控] 第 {gen} 代结束后距尾窗剩余 {_fmt_secs(secs_before_evo_cutoff())}，已不足以开启第 {gen + 1} 代；跳过冗余 Meta-Director，优先把窗口留给跨岛终极融合。"
+                )
                 break
 
             meta_cap = cap_stage_budget(
@@ -545,7 +633,6 @@ try:
     # -----------------------------------------------------------------------
     # 最终阶段：跨岛正交融合与极简消融重铸
     # -----------------------------------------------------------------------
-    min_synth_secs = max(300, int(SCHED.get("synthesisTimeoutSecs", 900) * 0.4))
     if (
         init_info.get("includeSynthesisPhase")
         and not init_info.get("synthesisCompleted")
@@ -573,16 +660,8 @@ try:
             )
             if remaining_wall_secs() > 25:
                 if IS_SOLUTION:
-                    await run_ts_step(
-                        "foundry-control",
-                        "--run-dir",
-                        RUN_DIR,
-                        "--cores",
-                        str(max(1, BG_CORES - EVAL_CORES)),
-                    )
+                    await run_ts_step("foundry-control", "--run-dir", RUN_DIR, "--cores", "0")
                 fin_synth_args = ["finish-synthesis", "--run-dir", RUN_DIR]
-                if IS_SOLUTION:
-                    fin_synth_args.extend(["--seed-concurrency", str(min(3, EVAL_CORES))])
                 last_summary = await run_ts_step(*fin_synth_args)
 
     # -----------------------------------------------------------------------

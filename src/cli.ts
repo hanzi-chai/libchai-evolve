@@ -27,6 +27,7 @@ import {
   runEvolutionWithCLI,
   runFoundryDaemon,
   runStandaloneSolve,
+  runStepHarvest,
   updateFoundryDaemonCommand,
 } from "./engine.ts";
 import { listProblems, loadProblem } from "./problem.ts";
@@ -76,8 +77,9 @@ function printHelp(): void {
       --goal <algorithm|solution> 终极目标：algorithm（冷启动算法探索，默认）或 solution（限定总预算找极致最优解）
       --wall-budget <duration>  总墙钟预算（solution 模式核心参数，如 3600、30m、1h、24h）
       --cores <N>               总可用 CPU 核数预算（如 16、24；solution 模式下驱动多核解池工厂）
-      --sprint-ratio <0..0.5>   solution 模式下最后全核纯冲刺期占总预算比例（默认 0.2）
+      --sprint-ratio <0..0.5>   solution 模式下终局纯收割尾窗占总预算比例（默认 0.12）
       --pool-size <N>           solution 模式下多样化精英解池容量（默认 24）
+      --import-runs <dir_csv>   可选，从任意多个历史运行目录客观导入精英解法与已验算解（保留零知识演化）
       --allow-multithread       solution 模式下放宽候选算法 std::thread 策略限制（默认关闭，推荐进程级多核）
       --mode <adaptive|fixed>   演化模式：adaptive（默认，自适应停滞/换血/收敛）或 fixed（固定代数）
   -i, --islands <N>             并行岛屿数（默认 4，由 Scout Agent 自主规划）
@@ -112,7 +114,7 @@ function printHelp(): void {
 
 常用 \`solve\` 选项:
   --algorithms <csv>            逗号分隔的一个或多个候选求解器文件路径（别名 --algorithm）
-  --from-run <run_dir>          自动导入某次演化运行目录的精英算法与已有解池
+  --from-run <dir_csv>          自动导入一个或多个历史演化运行目录的精英算法与已有解池（逗号分隔）
   --init <csv>                  可选，逗号分隔的初始解文件路径
   --cores <N>                   使用 CPU 核数（默认 8）
   --wall-budget <duration>      总墙钟时间预算（默认 30m，支持 3600 / 1h / 24h）
@@ -288,6 +290,7 @@ const SHARED_RUN_CLI_OPTIONS = {
   cores: { type: "string" as const },
   "sprint-ratio": { type: "string" as const },
   "pool-size": { type: "string" as const },
+  "import-runs": { type: "string" as const },
   "allow-multithread": { type: "boolean" as const },
   mode: { type: "string" as const },
   agent: { type: "string" as const, short: "a" },
@@ -334,6 +337,10 @@ function buildRunOptionsFromValues(
     cores: num("cores"),
     sprintRatio: num("sprint-ratio"),
     poolSize: num("pool-size"),
+    importRuns: str("import-runs")
+      ?.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
     allowMultithread: Boolean(values["allow-multithread"]),
     runName: str("run-name"),
     resumeDir: str("resume"),
@@ -559,9 +566,8 @@ async function cmdPromote(argv: string[]): Promise<number> {
 function resolveStepSchedule(db: IslandDB, timeoutScale = 1.0) {
   const isSolution = db.config.goal === "solution";
   const cores = Math.max(1, db.config.cores);
-  const reserveCores = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
-  const bgCores = Math.max(1, cores - reserveCores);
-  const evalCores = Math.max(1, Math.min(4, Math.floor(cores / 3)));
+  const bgCores = cores >= 4 ? cores - 1 : cores;
+  const evalCores = cores;
 
   if (isSolution) {
     const wall = db.config.wallBudgetSecs ?? 3600;
@@ -572,6 +578,9 @@ function resolveStepSchedule(db: IslandDB, timeoutScale = 1.0) {
       bgCores,
       evalCores,
       sprintReserveSecs: sched.sprintReserveSecs,
+      synthesisReserveSecs: sched.synthesisReserveSecs,
+      harvestBaseSecs: sched.harvestBaseSecs,
+      harvestMaxSecs: sched.harvestMaxSecs,
       scoutTimeoutSecs: sched.scoutTimeoutSecs,
       bootstrapTimeoutSecs: sched.bootstrapTimeoutSecs,
       islandTimeoutSecs: sched.islandTimeoutSecs,
@@ -586,6 +595,9 @@ function resolveStepSchedule(db: IslandDB, timeoutScale = 1.0) {
     bgCores,
     evalCores,
     sprintReserveSecs: 0,
+    synthesisReserveSecs: Math.round(algo.synthesisTimeoutSecs * 0.65),
+    harvestBaseSecs: 0,
+    harvestMaxSecs: 0,
     ...algo,
   };
 }
@@ -672,6 +684,9 @@ async function cmdStep(argv: string[]): Promise<number> {
           islandTimeoutSecs: sched.islandTimeoutSecs,
           metaTimeoutSecs: sched.metaTimeoutSecs,
           synthesisTimeoutSecs: sched.synthesisTimeoutSecs,
+          synthesisReserveSecs: sched.synthesisReserveSecs,
+          harvestBaseSecs: sched.harvestBaseSecs,
+          harvestMaxSecs: sched.harvestMaxSecs,
         },
         mode: db.config.mode,
         scoutCompleted: db.scoutCompleted,
@@ -682,12 +697,13 @@ async function cmdStep(argv: string[]): Promise<number> {
         stoppedEarly: db.stoppedEarly,
         synthesisCompleted: db.synthesisCompleted,
         includeSynthesisPhase: db.config.includeSynthesisPhase,
+        importedAlgorithmsCount: db.importedAlgorithms.length,
       }),
     );
     return 0;
   }
 
-  if (action === "plan-scout") {
+  const parseCommonPlan = async (extraOpts: Record<string, { type: "string" | "boolean" }> = {}) => {
     const { values } = parseArgs({
       args: rest,
       options: {
@@ -695,175 +711,97 @@ async function cmdStep(argv: string[]): Promise<number> {
         "inline-json": { type: "boolean" },
         "stage-budget": { type: "string" },
         "timeout-scale": { type: "string" },
+        ...extraOpts,
       },
     });
-    if (!values["run-dir"]) throw new Error("step plan-scout 缺少 --run-dir");
+    if (typeof values["run-dir"] !== "string" || !values["run-dir"]) {
+      throw new Error(`step ${action} 缺少 --run-dir`);
+    }
     const db = await loadDbFromRunDir(values["run-dir"]);
-    const scale = values["timeout-scale"] ? Number(values["timeout-scale"]) : 1.0;
-    const sched = resolveStepSchedule(db, Number.isFinite(scale) && scale > 0 ? scale : 1.0);
-    const stageCap = values["stage-budget"]
-      ? Math.max(60, Number(values["stage-budget"]))
-      : sched.scoutTimeoutSecs;
-    const batch = planScout(db, () => Boolean(values["inline-json"]), logErr, stageCap);
+    const rawScale = typeof values["timeout-scale"] === "string" ? Number(values["timeout-scale"]) : 1.0;
+    const sched = resolveStepSchedule(db, Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1.0);
+    const explicitCap = typeof values["stage-budget"] === "string" ? Math.max(60, Number(values["stage-budget"])) : null;
+    return { values, db, sched, explicitCap, inline: () => Boolean(values["inline-json"]) };
+  };
+
+  const emitPlanBatch = (
+    db: IslandDB,
+    sched: ReturnType<typeof resolveStepSchedule>,
+    stageCap: number,
+    batch: ReturnType<typeof planScout>,
+    extra: Record<string, unknown> = {},
+  ) => {
     if (batch) {
-      recordBatchTaskClocks(
-        db,
-        batch.tasks,
-        batch.phaseLabel,
-        stageCap,
-        buildStepRunTiming(db, sched.sprintReserveSecs),
-      );
+      recordBatchTaskClocks(db, batch.tasks, batch.phaseLabel, stageCap, buildStepRunTiming(db, sched.sprintReserveSecs));
     }
     console.log(
-      JSON.stringify(
-        batch
-          ? {
-              phaseLabel: batch.phaseLabel,
-              stageBudgetSecs: stageCap,
-              tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t),
-            }
-          : { phaseLabel: "", stageBudgetSecs: stageCap, tasks: [] },
-      ),
+      JSON.stringify({
+        phaseLabel: batch?.phaseLabel ?? "",
+        stageBudgetSecs: stageCap,
+        ...extra,
+        tasks: batch ? batch.tasks.map(({ prompt: _omit, ...t }) => t) : [],
+      }),
     );
+  };
+
+  const parseSeedConc = (raw?: string | boolean) => {
+    const n = typeof raw === "string" ? Number(raw) : Number.NaN;
+    return Number.isFinite(n) && n >= 1 ? n : undefined;
+  };
+
+  if (action === "plan-scout") {
+    const { values, db, sched, explicitCap, inline } = await parseCommonPlan({ "retry-hint": { type: "string" } });
+    const stageCap = explicitCap ?? sched.scoutTimeoutSecs;
+    const batch = planScout(db, inline, logErr, stageCap, typeof values["retry-hint"] === "string" ? values["retry-hint"] : undefined);
+    emitPlanBatch(db, sched, stageCap, batch);
     return 0;
   }
 
   if (action === "finish-scout") {
-    const { values } = parseArgs({
-      args: rest,
-      options: { "run-dir": { type: "string" } },
-    });
+    const { values } = parseArgs({ args: rest, options: { "run-dir": { type: "string" } } });
     if (!values["run-dir"]) throw new Error("step finish-scout 缺少 --run-dir");
     const db = await loadDbFromRunDir(values["run-dir"]);
+    const scoutJson = readJsonIfExists<Record<string, unknown>>(path.join(db.runDir, "scout", "scout_result.json"));
+    const hasIslands = Boolean(scoutJson && Array.isArray(scoutJson.islands) && scoutJson.islands.length >= 2);
+    const hasInsights = fs.existsSync(db.insightsPath);
     const specs = finishScout(db, logErr);
-    console.log(
-      JSON.stringify({
-        islandsCount: specs.length,
-        islandSlugs: specs.map((s) => s.slug),
-        hypothesesCount: db.hypothesesBacklog.length,
-      }),
-    );
+    console.log(JSON.stringify({ islandsCount: specs.length, islandSlugs: specs.map((s) => s.slug), hypothesesCount: db.hypothesesBacklog.length, hasInsights, hasIslands }));
     return 0;
   }
 
   if (action === "plan-bootstrap") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        "inline-json": { type: "boolean" },
-        "stage-budget": { type: "string" },
-        "timeout-scale": { type: "string" },
-        "retry-hint": { type: "string" },
-        "reset-bootstrap": { type: "boolean" },
-      },
+    const { values, db, sched, explicitCap, inline } = await parseCommonPlan({
+      "retry-hint": { type: "string" },
+      "reset-bootstrap": { type: "boolean" },
     });
-    if (!values["run-dir"]) throw new Error("step plan-bootstrap 缺少 --run-dir");
-    const db = await loadDbFromRunDir(values["run-dir"]);
     if (values["reset-bootstrap"]) {
       db.bootstrapCompleted = false;
       db.save();
     }
-    const scale = values["timeout-scale"] ? Number(values["timeout-scale"]) : 1.0;
-    const sched = resolveStepSchedule(db, Number.isFinite(scale) && scale > 0 ? scale : 1.0);
-    const stageCap = values["stage-budget"]
-      ? Math.max(60, Number(values["stage-budget"]))
-      : sched.bootstrapTimeoutSecs;
-    const batch = planBootstrap(
-      db,
-      () => Boolean(values["inline-json"]),
-      logErr,
-      stageCap,
-      values["retry-hint"] || undefined,
-    );
-    if (batch) {
-      recordBatchTaskClocks(
-        db,
-        batch.tasks,
-        batch.phaseLabel,
-        stageCap,
-        buildStepRunTiming(db, sched.sprintReserveSecs),
-      );
-    }
-    console.log(
-      JSON.stringify(
-        batch
-          ? {
-              phaseLabel: batch.phaseLabel,
-              stageBudgetSecs: stageCap,
-              tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t),
-            }
-          : { phaseLabel: "", stageBudgetSecs: stageCap, tasks: [] },
-      ),
-    );
+    const stageCap = explicitCap ?? sched.bootstrapTimeoutSecs;
+    const batch = planBootstrap(db, inline, logErr, stageCap, typeof values["retry-hint"] === "string" ? values["retry-hint"] : undefined);
+    emitPlanBatch(db, sched, stageCap, batch);
     return 0;
   }
 
   if (action === "finish-bootstrap") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        "seed-concurrency": { type: "string" },
-      },
-    });
+    const { values } = parseArgs({ args: rest, options: { "run-dir": { type: "string" }, "seed-concurrency": { type: "string" } } });
     if (!values["run-dir"]) throw new Error("step finish-bootstrap 缺少 --run-dir");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const pool = makeStepSolutionPool(db);
-    const seedConc = values["seed-concurrency"] ? Number(values["seed-concurrency"]) : undefined;
-    const base = await finishBootstrap(db, logErr, {
-      pool,
-      startedAtMs: db.startedAtMs,
-      seedConcurrency: seedConc && Number.isFinite(seedConc) ? Math.max(1, seedConc) : undefined,
-    });
-    if (db.config.goal === "solution" && base.valid) {
-      updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
-    }
-    console.log(
-      JSON.stringify({
-        baselineId: base.id,
-        valid: base.valid,
-        error: base.error,
-        baselineSummary: db.formatBriefMetrics(base),
-      }),
-    );
+    const base = await finishBootstrap(db, logErr, { pool, startedAtMs: db.startedAtMs, seedConcurrency: parseSeedConc(values["seed-concurrency"]) });
+    if (db.config.goal === "solution" && base.valid) updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
+    console.log(JSON.stringify({ baselineId: base.id, valid: base.valid, error: base.error, baselineSummary: db.formatBriefMetrics(base) }));
     return 0;
   }
 
   if (action === "plan-gen") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        gen: { type: "string" },
-        "inline-json": { type: "boolean" },
-        "stage-budget": { type: "string" },
-        "timeout-scale": { type: "string" },
-      },
-    });
-    if (!values["run-dir"] || !values.gen) throw new Error("step plan-gen 缺少 --run-dir 或 --gen");
-    const db = await loadDbFromRunDir(values["run-dir"]);
-    const scale = values["timeout-scale"] ? Number(values["timeout-scale"]) : 1.0;
-    const sched = resolveStepSchedule(db, Number.isFinite(scale) && scale > 0 ? scale : 1.0);
-    const stageCap = values["stage-budget"]
-      ? Math.max(60, Number(values["stage-budget"]))
-      : sched.islandTimeoutSecs;
+    const { values, db, sched, explicitCap, inline } = await parseCommonPlan({ gen: { type: "string" } });
+    if (typeof values.gen !== "string") throw new Error("step plan-gen 缺少 --gen");
+    const stageCap = explicitCap ?? sched.islandTimeoutSecs;
     const liveCtx = await buildStepLiveContext(db);
-    const batch = planGeneration(
-      db,
-      Number(values.gen),
-      () => Boolean(values["inline-json"]),
-      logErr,
-      liveCtx,
-      stageCap,
-    );
-    recordBatchTaskClocks(
-      db,
-      batch.tasks,
-      batch.phaseLabel,
-      stageCap,
-      buildStepRunTiming(db, sched.sprintReserveSecs),
-    );
+    const batch = planGeneration(db, Number(values.gen), inline, logErr, liveCtx, stageCap);
+    recordBatchTaskClocks(db, batch.tasks, batch.phaseLabel, stageCap, buildStepRunTiming(db, sched.sprintReserveSecs));
     console.log(
       JSON.stringify({
         phaseLabel: batch.phaseLabel,
@@ -881,156 +819,50 @@ async function cmdStep(argv: string[]): Promise<number> {
   }
 
   if (action === "finish-gen") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        gen: { type: "string" },
-        "seed-concurrency": { type: "string" },
-      },
-    });
+    const { values } = parseArgs({ args: rest, options: { "run-dir": { type: "string" }, gen: { type: "string" }, "seed-concurrency": { type: "string" } } });
     if (!values["run-dir"] || !values.gen) throw new Error("step finish-gen 缺少 --run-dir 或 --gen");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const pool = makeStepSolutionPool(db);
-    const seedConc = values["seed-concurrency"] ? Number(values["seed-concurrency"]) : undefined;
-    const champ = await finishGeneration(db, Number(values.gen), logErr, {
-      pool,
-      startedAtMs: db.startedAtMs,
-      seedConcurrency: seedConc && Number.isFinite(seedConc) ? Math.max(1, seedConc) : undefined,
-    });
-    if (db.config.goal === "solution") {
-      updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
-    }
-    console.log(
-      JSON.stringify({
-        championId: champ?.id ?? null,
-        championSummary: champ ? db.formatBriefMetrics(champ) : "",
-        bestPoolObjective: pool?.bestObjective ?? null,
-        reportPath: db.reportPath,
-      }),
-    );
+    const champ = await finishGeneration(db, Number(values.gen), logErr, { pool, startedAtMs: db.startedAtMs, seedConcurrency: parseSeedConc(values["seed-concurrency"]) });
+    if (db.config.goal === "solution") updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
+    console.log(JSON.stringify({ championId: champ?.id ?? null, championSummary: champ ? db.formatBriefMetrics(champ) : "", bestPoolObjective: pool?.bestObjective ?? null, reportPath: db.reportPath }));
     return 0;
   }
 
   if (action === "plan-meta") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        gen: { type: "string" },
-        "inline-json": { type: "boolean" },
-        "stage-budget": { type: "string" },
-        "timeout-scale": { type: "string" },
-      },
-    });
-    if (!values["run-dir"] || !values.gen) throw new Error("step plan-meta 缺少 --run-dir 或 --gen");
-    const db = await loadDbFromRunDir(values["run-dir"]);
-    const scale = values["timeout-scale"] ? Number(values["timeout-scale"]) : 1.0;
-    const sched = resolveStepSchedule(db, Number.isFinite(scale) && scale > 0 ? scale : 1.0);
-    const stageCap = values["stage-budget"]
-      ? Math.max(60, Number(values["stage-budget"]))
-      : sched.metaTimeoutSecs;
+    const { values, db, sched, explicitCap, inline } = await parseCommonPlan({ gen: { type: "string" } });
+    if (typeof values.gen !== "string") throw new Error("step plan-meta 缺少 --gen");
+    const stageCap = explicitCap ?? sched.metaTimeoutSecs;
     const liveCtx = await buildStepLiveContext(db);
-    const batch = planMetaDirector(
-      db,
-      Number(values.gen),
-      () => Boolean(values["inline-json"]),
-      logErr,
-      liveCtx,
-      stageCap,
-    );
-    recordBatchTaskClocks(
-      db,
-      batch.tasks,
-      batch.phaseLabel,
-      stageCap,
-      buildStepRunTiming(db, sched.sprintReserveSecs),
-    );
-    console.log(
-      JSON.stringify({
-        phaseLabel: batch.phaseLabel,
-        stageBudgetSecs: stageCap,
-        bestObjective: liveCtx?.bestObjective ?? null,
-        tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t),
-      }),
-    );
+    const batch = planMetaDirector(db, Number(values.gen), inline, logErr, liveCtx, stageCap);
+    emitPlanBatch(db, sched, stageCap, batch, { bestObjective: liveCtx?.bestObjective ?? null });
     return 0;
   }
 
   if (action === "finish-meta") {
-    const { values } = parseArgs({
-      args: rest,
-      options: { "run-dir": { type: "string" }, gen: { type: "string" } },
-    });
+    const { values } = parseArgs({ args: rest, options: { "run-dir": { type: "string" }, gen: { type: "string" } } });
     if (!values["run-dir"] || !values.gen) throw new Error("step finish-meta 缺少 --run-dir 或 --gen");
     const db = await loadDbFromRunDir(values["run-dir"]);
-    const res = finishMetaDirector(db, Number(values.gen), logErr);
-    console.log(JSON.stringify(res));
+    console.log(JSON.stringify(finishMetaDirector(db, Number(values.gen), logErr)));
     return 0;
   }
 
   if (action === "plan-synthesis") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        "inline-json": { type: "boolean" },
-        "stage-budget": { type: "string" },
-        "timeout-scale": { type: "string" },
-      },
-    });
-    if (!values["run-dir"]) throw new Error("step plan-synthesis 缺少 --run-dir");
-    const db = await loadDbFromRunDir(values["run-dir"]);
-    const scale = values["timeout-scale"] ? Number(values["timeout-scale"]) : 1.0;
-    const sched = resolveStepSchedule(db, Number.isFinite(scale) && scale > 0 ? scale : 1.0);
-    const stageCap = values["stage-budget"]
-      ? Math.max(60, Number(values["stage-budget"]))
-      : sched.synthesisTimeoutSecs;
+    const { db, sched, explicitCap, inline } = await parseCommonPlan();
+    const stageCap = explicitCap ?? sched.synthesisTimeoutSecs;
     const liveCtx = await buildStepLiveContext(db);
-    const batch = planSynthesis(db, () => Boolean(values["inline-json"]), logErr, liveCtx, stageCap);
-    if (batch) {
-      recordBatchTaskClocks(
-        db,
-        batch.tasks,
-        batch.phaseLabel,
-        stageCap,
-        buildStepRunTiming(db, sched.sprintReserveSecs),
-      );
-    }
-    console.log(
-      JSON.stringify(
-        batch
-          ? {
-              phaseLabel: batch.phaseLabel,
-              stageBudgetSecs: stageCap,
-              tasks: batch.tasks.map(({ prompt: _omit, ...t }) => t),
-            }
-          : { phaseLabel: "", stageBudgetSecs: stageCap, tasks: [] },
-      ),
-    );
+    const batch = planSynthesis(db, inline, logErr, liveCtx, stageCap);
+    emitPlanBatch(db, sched, stageCap, batch);
     return 0;
   }
 
   if (action === "finish-synthesis") {
-    const { values } = parseArgs({
-      args: rest,
-      options: {
-        "run-dir": { type: "string" },
-        "seed-concurrency": { type: "string" },
-      },
-    });
+    const { values } = parseArgs({ args: rest, options: { "run-dir": { type: "string" }, "seed-concurrency": { type: "string" } } });
     if (!values["run-dir"]) throw new Error("step finish-synthesis 缺少 --run-dir");
     const db = await loadDbFromRunDir(values["run-dir"]);
     const pool = makeStepSolutionPool(db);
-    const seedConc = values["seed-concurrency"] ? Number(values["seed-concurrency"]) : undefined;
-    const champ = await finishSynthesis(db, logErr, {
-      pool,
-      startedAtMs: db.startedAtMs,
-      seedConcurrency: seedConc && Number.isFinite(seedConc) ? Math.max(1, seedConc) : undefined,
-    });
-    if (db.config.goal === "solution") {
-      updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
-    }
+    const champ = await finishSynthesis(db, logErr, { pool, startedAtMs: db.startedAtMs, seedConcurrency: parseSeedConc(values["seed-concurrency"]) });
+    if (db.config.goal === "solution") updateFoundryDaemonCommand(db.runDir, { bumpSyncDb: true });
     console.log(
       JSON.stringify({
         championId: champ?.id ?? null,
@@ -1041,6 +873,27 @@ async function cmdStep(argv: string[]): Promise<number> {
         reportPath: db.reportPath,
       }),
     );
+    return 0;
+  }
+
+  if (action === "harvest") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        "run-dir": { type: "string" },
+        "base-secs": { type: "string" },
+        "max-secs": { type: "string" },
+        "bg-cores": { type: "string" },
+      },
+    });
+    if (!values["run-dir"]) throw new Error("step harvest 缺少 --run-dir");
+    const db = await loadDbFromRunDir(values["run-dir"]);
+    const sched = resolveStepSchedule(db, 1.0);
+    const baseSecs = values["base-secs"] ? Number(values["base-secs"]) : sched.harvestBaseSecs || 120;
+    const maxSecs = values["max-secs"] ? Number(values["max-secs"]) : sched.harvestMaxSecs || 300;
+    const bgCores = values["bg-cores"] ? Number(values["bg-cores"]) : sched.bgCores;
+    const res = await runStepHarvest(db, { baseSecs, maxSecs, bgCores }, logErr);
+    console.log(JSON.stringify(res));
     return 0;
   }
 
@@ -1080,7 +933,7 @@ async function cmdStep(argv: string[]): Promise<number> {
     const role: FoundryAlgoRole =
       roleRaw === "breaker" || roleRaw === "refine" || roleRaw === "explore" ? roleRaw : "general";
     const next = updateFoundryDaemonCommand(values["run-dir"], {
-      targetCores: values.cores ? Number(values.cores) : undefined,
+      targetCores: values.cores !== undefined ? Number(values.cores) : undefined,
       sprintMode: values.sprint !== undefined ? Boolean(values.sprint) : undefined,
       stop: values.stop !== undefined ? Boolean(values.stop) : undefined,
       bumpSyncDb: Boolean(values["sync-db"]),

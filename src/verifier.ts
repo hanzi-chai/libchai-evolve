@@ -317,15 +317,19 @@ export async function verifyCandidate(opts: {
   seedConcurrency?: number;
   initSolutionPath?: string | null;
   /** solution 模式可选：在冷启动多种子之外，并行加跑一个以当前全局最优解为起点的热启动种子以实测破壁能力 */
+  warmEvalInitId?: string | null;
   warmEvalInitPath?: string | null;
   warmEvalBaseObjective?: number | null;
   /** solution 模式可选：再并行加跑一个次精英层热启动种子，在全局最优饱和时提供有梯度的深水精修信号 */
+  warmEvalMidInitId?: string | null;
   warmEvalMidInitPath?: string | null;
   warmEvalMidBaseObjective?: number | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   warmEvalSeed?: number;
   warmEvalMidSeed?: number;
+  /** 可选全局共享核信号量：用于跨候选统一硬控总并发进程数 <= cores，彻底杜绝 CPU 争抢污染测速 */
+  sharedSeedSem?: Semaphore;
   saveArtifactTo?: string | null;
   collectAllArtifactsDir?: string | null;
   checkPolicy?: boolean;
@@ -440,7 +444,7 @@ export async function verifyCandidate(opts: {
 
     type SeedOutcome = { ok: true; record: SeedEvalRecord } | { ok: false; stage: string; error: string };
 
-    const seedSem = new Semaphore(seedConcurrency);
+    const seedSem = opts.sharedSeedSem ?? new Semaphore(seedConcurrency);
     const binPath = compiled.binPath;
 
     const runOneSeed = async (
@@ -639,6 +643,7 @@ export async function verifyCandidate(opts: {
           objective: wr.primary_metric,
           path: dest,
           warmStart: true,
+          parentSolutionId: opts.warmEvalInitId ?? undefined,
           metrics: wr.metrics,
         });
       }
@@ -651,6 +656,7 @@ export async function verifyCandidate(opts: {
           objective: wmr.primary_metric,
           path: dest,
           warmStart: true,
+          parentSolutionId: opts.warmEvalMidInitId ?? undefined,
           metrics: wmr.metrics,
         });
       }
@@ -853,13 +859,16 @@ export async function runOfficialVerifier(opts: {
   artifactOut: string | null;
   collectAllArtifactsDir?: string | null;
   initSolutionPath?: string | null;
+  warmEvalInitId?: string | null;
   warmEvalInitPath?: string | null;
   warmEvalBaseObjective?: number | null;
+  warmEvalMidInitId?: string | null;
   warmEvalMidInitPath?: string | null;
   warmEvalMidBaseObjective?: number | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   seedConcurrency?: number;
+  sharedSeedSem?: Semaphore;
   allowMultithread?: boolean;
   frameworkHardLineLimit?: number;
   signal?: AbortSignal;
@@ -884,9 +893,12 @@ export async function runOfficialVerifier(opts: {
       seeds: parseSeedList(opts.seeds),
       threads: 1,
       seedConcurrency: opts.seedConcurrency,
+      sharedSeedSem: opts.sharedSeedSem,
       initSolutionPath: opts.initSolutionPath,
+      warmEvalInitId: opts.warmEvalInitId,
       warmEvalInitPath: opts.warmEvalInitPath,
       warmEvalBaseObjective: opts.warmEvalBaseObjective,
+      warmEvalMidInitId: opts.warmEvalMidInitId,
       warmEvalMidInitPath: opts.warmEvalMidInitPath,
       warmEvalMidBaseObjective: opts.warmEvalMidBaseObjective,
       warmEvalMatePath: opts.warmEvalMatePath,
@@ -915,7 +927,7 @@ export async function runCustomDiagnoseTool(db: IslandDB, artifactPath: string |
   return res.stdout.trim().slice(0, 3000);
 }
 
-/** 批量官方验证（直跑正式预算，实时吸收解池并运行自建诊断工具） */
+/** 批量官方验证（直跑正式预算、全局单信号量严格限核防过载、实时吸收解池并运行自建诊断工具） */
 export async function evaluateBatch(opts: {
   db: IslandDB;
   candidates: Individual[];
@@ -923,12 +935,22 @@ export async function evaluateBatch(opts: {
   pool?: SolutionPool;
   startedAtMs?: number;
   seedConcurrency?: number;
+  /** 可选验证期总可用 CPU 核数硬上限（默认在 solution 下取 cfg.cores，确保全机零 CPU 过载争抢） */
+  maxTotalCores?: number;
   signal?: AbortSignal;
 }): Promise<void> {
   const { db, candidates, log, pool, startedAtMs, seedConcurrency, signal } = opts;
   const problem = db.problem;
   const cfg = db.config;
-  const sem = new Semaphore(cfg.maxEvalConcurrency);
+  const totalCores = Math.max(
+    1,
+    opts.maxTotalCores ??
+      (cfg.goal === "solution"
+        ? cfg.cores
+        : Math.max(cfg.maxEvalConcurrency, cfg.maxEvalConcurrency * Math.max(1, seedConcurrency ?? 1))),
+  );
+  const compileSem = new Semaphore(Math.max(1, Math.min(candidates.length || 1, cfg.maxEvalConcurrency, totalCores)));
+  const globalSeedSem = new Semaphore(totalCores);
   const problemResultsDir = path.join(RESULTS_DIR, problem.name);
   const elapsedSecs = () => (startedAtMs ? Math.max(0, (Date.now() - startedAtMs) / 1000) : 0);
 
@@ -936,7 +958,7 @@ export async function evaluateBatch(opts: {
   const extraLevels = evalLevel > -3 ? [evalLevel - 1] : [];
 
   log(
-    `官方正式验证（主挡位=${formatBudgetLevel(evalLevel)}${extraLevels.length > 0 ? `, 对照=${formatBudgetLevel(extraLevels[0])}` : ""}, seeds=${cfg.evalSeeds}, 并发=${cfg.maxEvalConcurrency}）评估 ${candidates.length} 个候选...`,
+    `官方正式验证（主挡位=${formatBudgetLevel(evalLevel)}${extraLevels.length > 0 ? `, 对照=${formatBudgetLevel(extraLevels[0])}` : ""}, seeds=${cfg.evalSeeds}, 总核硬限=${totalCores}）评估 ${candidates.length} 个候选...`,
   );
 
   const fullResults = await Promise.all(
@@ -950,7 +972,6 @@ export async function evaluateBatch(opts: {
       const curChampion = cfg.goal === "solution" && pool ? pool.bestSolution() : null;
       const curMidElite = cfg.goal === "solution" && pool ? pool.sampleMidTierForWarmEval() : null;
       const curMate = curChampion && pool ? pool.sampleDistinctMate(curChampion.id) : null;
-      const extraTaskCount = extraLevels.length + (curChampion ? 1 : 0) + (curMidElite ? 1 : 0);
       const { report, summary } = await runOfficialVerifier({
         problem,
         candidatePath: ind.codePath,
@@ -960,18 +981,19 @@ export async function evaluateBatch(opts: {
         jsonOut: fullJson,
         artifactOut: artOut,
         collectAllArtifactsDir: collectDir,
+        warmEvalInitId: curChampion?.id ?? null,
         warmEvalInitPath: curChampion?.filePath ?? null,
         warmEvalBaseObjective: curChampion?.objective ?? null,
+        warmEvalMidInitId: curMidElite?.id ?? null,
         warmEvalMidInitPath: curMidElite?.filePath ?? null,
         warmEvalMidBaseObjective: curMidElite?.objective ?? null,
         warmEvalMatePath: curMate?.filePath ?? null,
         warmEvalPoolDir: curChampion && pool ? pool.activePoolDir : null,
-        // 4 岛 × 4 核 = 16 核满载一轮完成（两个 R-1=30s 子任务自动共享第 4 核刚好 60s，零排队！）
-        seedConcurrency: Math.min(4, Math.max(2 + extraTaskCount, seedConcurrency ?? 1)),
+        sharedSeedSem: globalSeedSem,
         allowMultithread: cfg.allowMultithread,
         frameworkHardLineLimit: cfg.codeLineHardLimit,
         signal,
-        sem,
+        sem: compileSem,
       });
 
       if (pool && report.valid && Array.isArray(report.collected_artifacts)) {
@@ -983,7 +1005,7 @@ export async function evaluateBatch(opts: {
             sourceAlgorithmId: ind.id,
             sourceAlgorithmName: ind.algorithmName || ind.islandSlug,
             sourceMode: art.warmStart ? "warm" : "eval",
-            parentSolutionId: art.warmStart ? curChampion?.id : undefined,
+            parentSolutionId: art.warmStart ? (art.parentSolutionId ?? curChampion?.id) : undefined,
             seed: art.seed,
             elapsedWallSecs: elapsedSecs(),
           });
