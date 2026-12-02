@@ -459,10 +459,10 @@ export class SolutionFoundry {
       return coldNew[Math.floor(Math.random() * coldNew.length)];
     }
 
-    // 2. 防饿死保底：仅对活跃（未休眠）算法生效，防止异构有效范式被边缘化，同时绝不复活零贡献僵尸算法
+    // 2. 非冲刺期防饿死保底；冲刺期禁止强行复活陈旧/低贡献算法，确保算力聚焦头部精英
     const starveThreshold = Math.max(10, list.length * 4);
     const starved = list.filter((a) => this.workerSeq - a.lastDispatchedSeq >= starveThreshold);
-    if (starved.length > 0 && Math.random() < 0.3) {
+    if (!this.sprintMode && starved.length > 0 && Math.random() < 0.3) {
       return starved[Math.floor(Math.random() * starved.length)];
     }
 
@@ -477,6 +477,8 @@ export class SolutionFoundry {
           ? a.recentRewards.reduce((s, x) => s + x, 0) / a.recentRewards.length
           : 0.2;
       const lifetimeAdmit = (a.admitted + a.warmImprovements * 0.5) / Math.max(1, a.runs);
+      // 热启动真实改进率（区分「真能改父解」的深水精修主力与「仅靠早期刷池」的旧算法）
+      const warmImproveRate = a.warmRuns > 0 ? a.warmImprovements / a.warmRuns : 0;
       let qualityBonus = 0;
       // 仅使用真实冷启动或严格改进 --init 父解后的 bestObjective 计算质量分，杜绝透传父解骗分
       if (a.bestObjective !== null && bestPoolObj !== null) {
@@ -497,17 +499,18 @@ export class SolutionFoundry {
           : isLongTrack && hasContribution && (a.role === "explore" || a.role === "refine")
             ? 0.25
             : 0;
-      // 冲刺期偏向支持热启动的深水精修/破壁器，但不再给失去热启动能力的算法加权
+      // 冲刺期偏向支持热启动的深水精修/破壁器
       const roleBoost =
         this.sprintMode && a.supportsWarmStart && (a.role === "breaker" || a.role === "refine")
-          ? 0.4
+          ? 0.45
           : this.sprintMode && a.supportsWarmStart
             ? 0.12
             : 0;
-      const ucb = Math.sqrt((0.7 * Math.log(totalRuns + 1)) / (a.runs + 1));
+      const ucb = Math.sqrt(((this.sprintMode ? 0.35 : 0.7) * Math.log(totalRuns + 1)) / (a.runs + 1));
       return (
         recentMean * 2.2 +
-        lifetimeAdmit * 0.6 +
+        warmImproveRate * (this.sprintMode ? 1.4 : 0.8) +
+        lifetimeAdmit * 0.5 +
         qualityBonus * 1.1 +
         warmProofBoost +
         longTrackBoost +
@@ -516,17 +519,21 @@ export class SolutionFoundry {
       );
     });
 
-    // 3. Softmax 概率组合采样（而非确定性 argmax），确保多正交活跃算法在多核上并行互喂
-    const temp = this.sprintMode ? 0.35 : 0.46;
-    const maxScore = Math.max(...scores);
-    const weights = scores.map((s) => Math.exp((s - maxScore) / temp));
+    // 3. 冲刺期聚焦 Top-K（85% 概率仅从综合得分前 4 精英中采样，15% 保留异构长尾探索），防旧算法稀释算力
+    let candIndices = list.map((_, i) => i);
+    if (this.sprintMode && list.length > 4 && Math.random() < 0.85) {
+      candIndices = [...candIndices].sort((a, b) => scores[b] - scores[a]).slice(0, 4);
+    }
+    const temp = this.sprintMode ? 0.22 : 0.46;
+    const maxScore = Math.max(...candIndices.map((i) => scores[i]));
+    const weights = candIndices.map((i) => Math.exp((scores[i] - maxScore) / temp));
     const sumW = weights.reduce((acc, w) => acc + w, 0);
     let r = Math.random() * sumW;
-    for (let i = 0; i < list.length; i++) {
-      r -= weights[i];
-      if (r <= 0) return list[i];
+    for (let k = 0; k < candIndices.length; k++) {
+      r -= weights[k];
+      if (r <= 0) return list[candIndices[k]];
     }
-    return list[list.length - 1];
+    return list[candIndices[candIndices.length - 1]];
   }
 
   /** 按算法角色、轨道类型（长轨/短轨）、解池状态与剩余时间决定冷/热启动、双亲解及单次时间片长度 */

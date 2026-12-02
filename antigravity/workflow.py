@@ -73,6 +73,17 @@ async def run_ts_step(*step_args: str) -> dict[str, Any]:
     return json.loads(stdout_txt)
 
 
+def _has_valid_result_json(result_file: Path) -> bool:
+    """检查 result_file 是否已包含有效业务 JSON（非纯 _error/_warning）。"""
+    if not result_file.exists():
+        return False
+    try:
+        raw = json.loads(result_file.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and any(not k.startswith("_") for k in raw)
+    except Exception:
+        return False
+
+
 def _save_error_preserving_valid(result_file: Path, err_msg: str) -> None:
     """超时或异常时保留 Agent 已落盘的有效业务 JSON，绝不覆盖损毁。"""
     existing: dict[str, Any] | None = None
@@ -99,36 +110,63 @@ async def execute_planned_tasks(
     timeout_secs: float | None = None,
     on_task_done: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> None:
-    """并发执行计划中的 Agent 任务，施加上限硬超时保护并将结构化输出写入各任务的 resultFile。"""
+    """并发执行计划中的 Agent 任务，采用“软超时 + 收尾宽限轮次 + 检查点 JSON 兜底”保护。"""
 
     async def _run_one(t: dict[str, Any]) -> None:
         prompt_text = Path(t["promptPath"]).read_text(encoding="utf-8")
         result_file = Path(t["resultFile"])
-
-        async def _invoke() -> Any:
-            return await agent(
-                prompt=prompt_text,
-                schema=t["schema"],
-                role=t["role"],
-                type_name="self",
-                workspace="inherit",
-                model=use_model,
-            )
+        worker = agent(
+            role=t["role"],
+            type_name="self",
+            workspace="inherit",
+            model=use_model,
+        )
+        has_cap = timeout_secs is not None and timeout_secs > 0
+        grace_secs = min(75.0, max(45.0, (timeout_secs or 0.0) * 0.12)) if has_cap and (timeout_secs or 0.0) >= 120 else 0.0
+        work_secs = max(60.0, (timeout_secs or 0.0) - grace_secs) if has_cap else None
 
         try:
-            if timeout_secs is not None and timeout_secs > 0:
-                res = await asyncio.wait_for(_invoke(), timeout=timeout_secs)
+            if work_secs is not None:
+                res = await asyncio.wait_for(worker(prompt_text, schema=t["schema"]), timeout=work_secs)
             else:
-                res = await _invoke()
+                res = await worker(prompt_text, schema=t["schema"])
             data = res if isinstance(res, dict) else {"raw": res}
             result_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except TimeoutError:
-            msg = f"Antigravity 任务 {t['taskId']} 达到阶段上限（{_fmt_secs(timeout_secs or 0)}）已截断收尾"
-            log(f"  [阶段超时] {msg}")
-            _save_error_preserving_valid(result_file, msg)
+            if _has_valid_result_json(result_file):
+                log(f"  [软超时回收] {t['taskId']} 已提前落盘检查点 JSON，直接复用并结束")
+            elif grace_secs > 0:
+                log(
+                    f"  [软超时收尾] {t['taskId']} 达到软上限（{_fmt_secs(work_secs or 0)}），发送宽限收尾指令（{_fmt_secs(grace_secs)}）..."
+                )
+                try:
+                    wrap_res = await asyncio.wait_for(
+                        worker(
+                            "本阶段时间配额已到。请立即停止一切文件编辑、编译与测试命令，直接基于当前已落盘的成果调用 finish 提交最终结构化 JSON。",
+                            schema=t["schema"],
+                        ),
+                        timeout=grace_secs,
+                    )
+                    data = wrap_res if isinstance(wrap_res, dict) else {"raw": wrap_res}
+                    result_file.write_text(
+                        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except Exception as wrap_exc:
+                    msg = (
+                        f"Antigravity 任务 {t['taskId']} 达到阶段上限（{_fmt_secs(timeout_secs or 0)}）已截断收尾"
+                        f"（宽限收尾未完成: {wrap_exc}）"
+                    )
+                    log(f"  [阶段超时] {msg}")
+                    _save_error_preserving_valid(result_file, msg)
+            else:
+                msg = f"Antigravity 任务 {t['taskId']} 达到阶段上限（{_fmt_secs(timeout_secs or 0)}）已截断收尾"
+                log(f"  [阶段超时] {msg}")
+                _save_error_preserving_valid(result_file, msg)
         except Exception as exc:
             log(f"  [AGENT 错误] {t['taskId']}: {exc}")
             _save_error_preserving_valid(result_file, str(exc))
+        finally:
+            del worker
 
         if on_task_done is not None:
             try:
@@ -211,8 +249,6 @@ if RAW_ARGS.get("code_line_hard_limit") is not None:
     init_args.extend(["--line-hard-limit", str(RAW_ARGS["code_line_hard_limit"])])
 if RAW_ARGS.get("agent_self_test_budget") is not None:
     init_args.extend(["--self-test-budget", str(RAW_ARGS["agent_self_test_budget"])])
-if RAW_ARGS.get("eval_stage1_budget") is not None:
-    init_args.extend(["--stage1-budget", str(RAW_ARGS["eval_stage1_budget"])])
 if RAW_ARGS.get("eval_full_budget") is not None:
     init_args.extend(["--full-budget", str(RAW_ARGS["eval_full_budget"])])
 if RAW_ARGS.get("eval_seeds") is not None:
@@ -399,10 +435,11 @@ try:
             if init_info.get("mode") == "fixed"
             else int(init_info["maxGenerations"])
         )
+        min_gen_secs = max(360, int(SCHED.get("islandTimeoutSecs", 900) * 0.5))
         for gen in range(int(init_info["completedGenerations"]) + 1, cap + 1):
-            if secs_before_evo_cutoff() < 120:
+            if secs_before_evo_cutoff() < min_gen_secs:
                 log(
-                    f"[总控] 距演化截止/冲刺窗口不足 120s（剩余 {_fmt_secs(remaining_wall_secs())}），结束新代数派发。"
+                    f"[总控] 距演化截止/冲刺窗口不足 {_fmt_secs(min_gen_secs)}（剩余 {_fmt_secs(remaining_wall_secs())}），跳过新代派发以避免碎片时间浪费。"
                 )
                 break
 
@@ -508,10 +545,11 @@ try:
     # -----------------------------------------------------------------------
     # 最终阶段：跨岛正交融合与极简消融重铸
     # -----------------------------------------------------------------------
+    min_synth_secs = max(300, int(SCHED.get("synthesisTimeoutSecs", 900) * 0.4))
     if (
         init_info.get("includeSynthesisPhase")
         and not init_info.get("synthesisCompleted")
-        and secs_before_evo_cutoff() >= (150 if IS_SOLUTION else 120)
+        and secs_before_evo_cutoff() >= min_synth_secs
     ):
         synth_cap = cap_stage_budget(
             SCHED.get("synthesisTimeoutSecs", 900),

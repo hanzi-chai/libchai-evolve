@@ -1,38 +1,20 @@
-/** 极简问题加载器（支持 problem.json / problem.ts）、客观合规策略检查与框架默认 MAP-Elites 轴 */
+/** 极简问题加载器（支持 problem.json / problem.ts）与客观合规策略检查 */
 
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
-  CoachingRule,
   Direction,
   DisplayMetric,
   ImeProblemSpec,
   IslandSpec,
-  MapElitesAxis,
   ProblemConfig,
   ScorerConfig,
   SolverRunnerConfig,
   SynthesisSpec,
   TieBreaker,
 } from "./types.ts";
-import { PROBLEMS_DIR, ROOT_DIR, renderTemplate } from "./utils.ts";
-
-/** 方案无关的默认 MAP-Elites 行为轴（代码紧凑度 × 相对基线吞吐效率，激励高效紧凑而非臃肿堆砌） */
-export const DEFAULT_MAP_ELITES_AXES: MapElitesAxis[] = [
-  {
-    metric: "code_lines",
-    label: "代码紧凑度",
-    thresholds: [900, 1600, 2400],
-    bucketNames: ["c0_compact(<900)", "c1_clean(900-1600)", "c2_medium(1600-2400)", "c3_heavy(>2400)"],
-  },
-  {
-    metric: "throughput_ratio",
-    label: "相对基线效率",
-    thresholds: [0.5, 1.5, 4.0],
-    bucketNames: ["e0_heavy(<0.5x)", "e1_normal(0.5-1.5x)", "e2_fast(1.5-4x)", "e3_turbo(>=4x)"],
-  },
-];
+import { PROBLEMS_DIR, ROOT_DIR } from "./utils.ts";
 
 /** 方案无关的默认最终融合变体：正交融合 + 精简消融 */
 export const DEFAULT_SYNTHESIS_VARIANTS: SynthesisSpec[] = [
@@ -46,7 +28,7 @@ export const DEFAULT_SYNTHESIS_VARIANTS: SynthesisSpec[] = [
     slug: "lean_ablation",
     title: "终极融合 B：极简消融与低方差重铸",
     mission:
-      "专门对抗代码膨胀与算子堆砌！审视所有供体，只保留经同预算配对 A/B 实测具有显著净收益的核心机制，彻底删除低效或重叠代码，重铸为极致简洁、高缓存命中、低方差的标杆实现。",
+      "专门对抗代码膨胀与算子堆砌！审视所有供体，只保留经实测具有显著净收益的核心机制，彻底删除低效或重叠代码，重铸为极致简洁、高缓存命中、低方差的标杆实现。",
   },
 ];
 
@@ -56,14 +38,6 @@ export function isObjectiveBetter(direction: Direction, a: number, b: number): b
 
 export function orientMetric(direction: Direction, val: number): number {
   return direction === "minimize" ? val : -val;
-}
-
-export function classifyMapElitesAxis(axis: MapElitesAxis, val: number | undefined): string {
-  if (val === undefined || !Number.isFinite(val)) return "unknown";
-  for (let i = 0; i < axis.thresholds.length; i++) {
-    if (val < axis.thresholds[i]) return axis.bucketNames[i];
-  }
-  return axis.bucketNames[axis.bucketNames.length - 1];
 }
 
 export function checkCandidatePolicy(
@@ -114,43 +88,6 @@ export function checkCandidatePolicy(
   return null;
 }
 
-export function renderVerifierCommand(
-  problem: ProblemConfig,
-  opts: {
-    candidate: string;
-    budget: number;
-    seeds: string;
-    jsonOut: string;
-    artifactOut: string | null;
-  },
-): string[] | null {
-  const raw = problem.verifier.command;
-  if (!raw || raw.length === 0) return null;
-  const vars: Record<string, string> = {
-    problem_dir: problem.problemDir,
-    root_dir: ROOT_DIR,
-    candidate: opts.candidate,
-    budget: opts.budget.toFixed(3),
-    seeds: opts.seeds,
-    json_out: opts.jsonOut,
-    artifact_out: opts.artifactOut ?? "",
-    ...problem.verifier.extraVars,
-  };
-  const cmd: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const tok = raw[i];
-    if (opts.artifactOut === null && i + 1 < raw.length && raw[i + 1] === "{artifact_out}") {
-      i += 1;
-      continue;
-    }
-    if (opts.artifactOut === null && tok.includes("{artifact_out}")) {
-      continue;
-    }
-    cmd.push(renderTemplate(tok, vars));
-  }
-  return cmd;
-}
-
 export function renderSelfTestCommand(
   problem: ProblemConfig,
   candidatePath: string,
@@ -158,74 +95,10 @@ export function renderSelfTestCommand(
   seedsOverride?: string,
   initSolutionPath?: string,
 ): string {
-  const seeds = seedsOverride ?? problem.verifier.stage1Seeds;
-  if (!problem.verifier.selfTestCommand) {
-    const cliEntry = path.join(ROOT_DIR, "src", "cli.ts");
-    const initPart = initSolutionPath ? ` --init ${initSolutionPath}` : "";
-    return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1${initPart}`;
-  }
-  const vars: Record<string, string> = {
-    problem_dir: problem.problemDir,
-    root_dir: ROOT_DIR,
-    problem: problem.name,
-    candidate: candidatePath,
-    self_test_budget: String(selfTestBudget),
-    budget: String(selfTestBudget),
-    seeds,
-    ...problem.verifier.extraVars,
-  };
-  return renderTemplate(problem.verifier.selfTestCommand, vars);
-}
-
-export function evaluateCoachingRules(
-  problem: ProblemConfig,
-  parentMetrics: Record<string, number>,
-  globalMaxMetrics: Record<string, number>,
-): string[] {
-  const hints: string[] = [];
-  for (const rule of problem.coachingRules) {
-    const val = parentMetrics[rule.metric];
-    if (val === undefined || !Number.isFinite(val)) continue;
-    let target: number;
-    if (rule.relativeToGlobalMax !== undefined) {
-      const gmax = globalMaxMetrics[rule.metric];
-      if (gmax === undefined || gmax <= 0) continue;
-      target = gmax * rule.relativeToGlobalMax;
-    } else if (rule.threshold !== undefined) {
-      target = rule.threshold;
-    } else {
-      continue;
-    }
-    let matched = false;
-    switch (rule.op) {
-      case ">=":
-        matched = val >= target;
-        break;
-      case "<=":
-        matched = val <= target;
-        break;
-      case ">":
-        matched = val > target;
-        break;
-      case "<":
-        matched = val < target;
-        break;
-      case "==":
-        matched = val === target;
-        break;
-    }
-    if (matched) {
-      const vars: Record<string, string> = {
-        value: Number.isInteger(val) ? String(val) : val.toFixed(2),
-        value_int: Math.round(val).toLocaleString("en-US"),
-        value_pct: (val * 100).toFixed(1),
-        target: target.toFixed(2),
-        global_max: Math.round(globalMaxMetrics[rule.metric] ?? 0).toLocaleString("en-US"),
-      };
-      hints.push(renderTemplate(rule.message, vars));
-    }
-  }
-  return hints;
+  const seeds = seedsOverride ?? problem.verifier.selfTestSeeds;
+  const cliEntry = path.join(ROOT_DIR, "src", "cli.ts");
+  const initPart = initSolutionPath ? ` --init ${initSolutionPath}` : "";
+  return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1${initPart}`;
 }
 
 export function resolveProblemDir(problemRef: string): string {
@@ -282,7 +155,6 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
   const objSec = asDict(raw.objective);
   const evSec = asDict(raw.verifier ?? raw.evaluator);
   const polSec = asDict(raw.policy);
-  const meAxesRaw = asDictList(asDict(raw.mapElites).axes);
 
   const problemName = String(pSec.name);
   const candidateFilename = String(pSec.candidateFilename);
@@ -331,13 +203,8 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     };
   }
 
-  const verifierCommand =
-    Array.isArray(evSec.command) && evSec.command.length > 0 ? evSec.command.map(String) : undefined;
-
-  if (!verifierCommand && (!solver || !scorer)) {
-    throw new Error(
-      `问题 '${problemName}' 必须提供 solver + scorer（如 score.ts）配置，或提供自定义 verifier.command。`,
-    );
+  if (!solver || !scorer) {
+    throw new Error(`问题 '${problemName}' 必须提供 solver 与 scorer（如 score.ts）配置。`);
   }
 
   const baselineFile = pSec.baselineFile ? path.resolve(pdir, String(pSec.baselineFile)) : undefined;
@@ -351,31 +218,6 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     metric: String(dm.metric),
     label: String(dm.label ?? dm.metric),
     fmt: dm.fmt !== undefined ? String(dm.fmt) : ".2f",
-  }));
-
-  const mapElitesAxes: MapElitesAxis[] =
-    meAxesRaw.length > 0
-      ? meAxesRaw.map((ax) => {
-          const thresholds = Array.isArray(ax.thresholds) ? ax.thresholds.map(Number) : [];
-          const bucketNames = Array.isArray(ax.bucketNames) ? ax.bucketNames.map(String) : [];
-          if (bucketNames.length !== thresholds.length + 1) {
-            throw new Error(`MAP-Elites 轴 '${ax.metric}' 的 bucketNames 数量必须等于 thresholds + 1`);
-          }
-          return {
-            metric: String(ax.metric),
-            label: String(ax.label ?? ax.metric),
-            thresholds,
-            bucketNames,
-          };
-        })
-      : DEFAULT_MAP_ELITES_AXES;
-
-  const coachingRules: CoachingRule[] = asDictList(raw.coachingRules).map((cr) => ({
-    metric: String(cr.metric),
-    op: cr.op as CoachingRule["op"],
-    threshold: cr.threshold !== undefined ? Number(cr.threshold) : undefined,
-    relativeToGlobalMax: cr.relativeToGlobalMax !== undefined ? Number(cr.relativeToGlobalMax) : undefined,
-    message: String(cr.message),
   }));
 
   const islands: IslandSpec[] = asDictList(raw.islands).map((isl, i) => ({
@@ -455,20 +297,12 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     solver,
     scorer,
     verifier: {
-      command: verifierCommand,
-      selfTestCommand: evSec.selfTestCommand ? String(evSec.selfTestCommand) : undefined,
-      stage1Budget: Number(evSec.stage1Budget ?? 10),
-      stage1Seeds: String(evSec.stage1Seeds ?? "101,202"),
-      stage1PruneRatio: Number(evSec.stage1PruneRatio ?? 1.35),
-      stage1PruneAbsMargin: Number(evSec.stage1PruneAbsMargin ?? 30),
+      selfTestSeeds: String(evSec.selfTestSeeds ?? evSec.stage1Seeds ?? "101,202"),
       fullBudget: Number(evSec.fullBudget ?? 60),
       fullSeeds: String(evSec.fullSeeds ?? "101,202,303,404"),
       selfTestBudget: Number(evSec.selfTestBudget ?? 10),
       maxEvalConcurrency: Number(evSec.maxEvalConcurrency ?? 5),
       artifactFilename: evSec.artifactFilename ? String(evSec.artifactFilename) : undefined,
-      extraVars: Object.fromEntries(
-        Object.entries(asDict(evSec.extraVars)).map(([k, v]) => [String(k), String(v)]),
-      ),
     },
     policy: {
       forbiddenPatterns: Array.isArray(polSec.forbiddenPatterns) ? polSec.forbiddenPatterns.map(String) : [],
@@ -479,8 +313,6 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
       codeLineHardLimit:
         polSec.codeLineHardLimit !== undefined ? Number(polSec.codeLineHardLimit) : undefined,
     },
-    mapElitesAxes,
-    coachingRules,
     islands,
     synthesisVariants,
   };

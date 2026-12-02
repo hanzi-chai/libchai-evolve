@@ -29,23 +29,6 @@
       "profile": "headless",
       "timeoutSecs": 1800,
       "extraArgs": ["--permission-mode", "danger-full-access", "--approval-policy", "never"]
-    },
-    "custom_example": {
-      "type": "custom",
-      "command": [
-        "my-agent-cli",
-        "--cwd",
-        "{cwd}",
-        "--prompt-file",
-        "{prompt_file}",
-        "--schema-file",
-        "{schema_file}",
-        "--result-file",
-        "{result_file}"
-      ],
-      "stdinPrompt": false,
-      "inlineJsonInstructions": true,
-      "timeoutSecs": 1800
     }
   }
 }

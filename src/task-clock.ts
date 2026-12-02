@@ -76,17 +76,17 @@ if (taskDeadline !== undefined) {
   const rem = (taskDeadline - now) / 1000;
   const total = taskBudget ?? Math.max(1, (taskDeadline - taskStart) / 1000);
   const pct = Math.min(100, Math.max(0, (taskElapsed / total) * 100));
-  lines.push(\`- 本任务剩余: \${fmt(rem)} / 配额 \${fmt(total)}（已用 \${pct.toFixed(1)}%，耗时 \${fmt(taskElapsed)}）\`);
+  const emergencySecs = Math.min(120, Math.max(60, Math.round(total * 0.22)));
+  const wrapSecs = Math.min(210, Math.max(emergencySecs + 45, Math.round(total * 0.35)));
+  lines.push(\`- 本任务剩余: \${fmt(rem)} / 配额 \${fmt(total)}（已用 \${pct.toFixed(1)}%）\`);
   if (rem <= 0) {
-    lines.push("- 节奏建议: 🚨 已达配额上限 — 请立刻停止一切实验，马上保存结果并输出最终 JSON！");
-  } else if (pct >= 85 || rem <= 75) {
-    lines.push("- 节奏建议: 🚨 紧急收尾期 — 请立刻停止新改动与反复自测，确认代码可编译通过、落盘并输出最终 JSON！");
-  } else if (pct >= 68 || rem <= 180) {
-    lines.push("- 节奏建议: ⚠️ 收尾验证期 — 停止大规模重构，确保当前最佳版本通过官方自测并准备写结果 JSON。");
-  } else if (pct >= 40) {
-    lines.push("- 节奏建议: 中段迭代期 — 聚焦高杠杆改动并用配对自测验证净收益，同时留意代码行数与吞吐效率。");
+    lines.push("- 节奏: 🚨 已到上限 — 立刻停止一切操作并提交最终 JSON！");
+  } else if (pct >= 80 || rem <= emergencySecs) {
+    lines.push("- 节奏: 🚨 紧急收尾 — 停止新改动与自测，确认当前最佳版本已落盘并立刻提交 JSON！");
+  } else if (pct >= 65 || rem <= wrapSecs) {
+    lines.push("- 节奏: ⚠️ 收尾验证 — 不再重构，跑完收尾检查后提交 JSON。");
   } else {
-    lines.push("- 节奏建议: 充裕推进期 — 可稳妥完成实现与首轮可编译验证，再逐步迭代优化。");
+    lines.push("- 节奏: 充裕推进期。");
   }
 } else {
   lines.push(\`- 本任务已耗时: \${fmt(taskElapsed)}（无硬性单任务截断上限）\`);

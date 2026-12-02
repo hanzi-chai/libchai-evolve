@@ -1,14 +1,13 @@
 /**
  * 持久化多岛演化数据库（v3）：
  * - 动态岛屿谱系与淘汰历史（由 Scout / Meta-Director 自主创建与演化）
- * - 帕累托前沿追踪（主目标 × 代码紧凑度 × 跨种子稳定性）
- * - 配对多种子统计显著性检测与自适应停滞/换血状态追踪
- * - MAP-Elites 行为网格真实参与迁移抽样（禁止单点全局广播）
+ * - 4 维帕累托前沿追踪（主目标 × 代码紧凑度 × 跨种子稳定性 × 评估吞吐）
+ * - 配对多种子统计显著性检测、跨岛同质化审计与自适应停滞/换血状态追踪
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { classifyMapElitesAxis, isObjectiveBetter, orientMetric } from "./problem.ts";
+import { isObjectiveBetter, orientMetric } from "./problem.ts";
 import type {
   EvalReport,
   FoundrySummary,
@@ -231,40 +230,6 @@ export class IslandDB {
     if (!mps || !Number.isFinite(mps) || mps <= 0) return 0;
     const ref = this.referenceMovesPerSec();
     return ref > 0 ? Math.round((mps / ref) * 100) / 100 : 1.0;
-  }
-
-  mapElitesCell(ind: Individual): string {
-    if (this.problem.mapElitesAxes.length === 0) return `island_${ind.islandSlug}`;
-    return this.problem.mapElitesAxes
-      .map((ax) => {
-        const val =
-          ax.metric === "throughput_ratio"
-            ? (ind.metrics.throughput_ratio ?? this.computeThroughputRatio(ind))
-            : ind.metrics[ax.metric];
-        return classifyMapElitesAxis(ax, val);
-      })
-      .join("|");
-  }
-
-  mapElitesArchive(maxGen?: number): Record<string, Individual> {
-    const archive: Record<string, Individual> = {};
-    for (const ind of this.validIndividuals(maxGen)) {
-      const cell = this.mapElitesCell(ind);
-      if (!archive[cell] || this.compareIndividuals(ind, archive[cell]) < 0) {
-        archive[cell] = ind;
-      }
-    }
-    return archive;
-  }
-
-  globalMaxMetrics(): Record<string, number> {
-    const out: Record<string, number> = {};
-    for (const ind of this.validIndividuals()) {
-      for (const [k, v] of Object.entries(ind.metrics)) {
-        if (out[k] === undefined || v > out[k]) out[k] = v;
-      }
-    }
-    return out;
   }
 
   /**
@@ -503,20 +468,6 @@ export class IslandDB {
       if (ringDonor) {
         return { parent, migrant: ringDonor, reason: `ring_migration_from_island_${neighbor}` };
       }
-    }
-
-    // MAP-Elites 多样性抽样：不同岛拿到不同行为单元格的异岛精英
-    const archive = this.mapElitesArchive();
-    const distinctElites = Object.entries(archive)
-      .filter(([, ind]) => ind.islandIdx !== islandIdx && ind.id !== parent?.id && ind.role !== "baseline")
-      .sort((a, b) => this.compareIndividuals(a[1], b[1]));
-    if (distinctElites.length > 0) {
-      const [cell, donor] = distinctElites[islandIdx % distinctElites.length];
-      return {
-        parent,
-        migrant: donor,
-        reason: `map_elites_migration(${cell})_from_island_${donor.islandIdx}`,
-      };
     }
 
     otherChamps.sort((a, b) => this.compareIndividuals(a, b));
@@ -993,26 +944,6 @@ export class IslandDB {
             `| ${h.generation} | \`${h.id}\` | ${h.valid ? "✅" : "❌"} | ${h.codeLines} | ${pv} | \`${rel}\` | ${hyp} |`,
           );
         }
-      }
-      lines.push("");
-    }
-
-    // MAP-Elites 网格
-    const archive = this.mapElitesArchive();
-    const cells = Object.keys(archive).sort();
-    if (cells.length > 0) {
-      const axesLabel = this.problem.mapElitesAxes.map((a) => a.label).join(" \\| ") || "岛屿";
-      lines.push(
-        "## MAP-Elites 行为多样性存档",
-        "",
-        `| 网格单元（${axesLabel}） | 精英 ID | ${obj.metric} | 摘要 |`,
-        "| --- | --- | ---: | --- |",
-      );
-      for (const cell of cells) {
-        const e = archive[cell];
-        lines.push(
-          `| \`${cell}\` | \`${e.id}\` | ${formatMetricValue(e.primaryMetric, ".2f")} | ${this.formatBriefMetrics(e)} |`,
-        );
       }
       lines.push("");
     }

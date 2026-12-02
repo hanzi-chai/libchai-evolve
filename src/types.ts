@@ -70,21 +70,6 @@ export interface ObjectiveConfig {
   throughputMetric?: string;
 }
 
-export interface MapElitesAxis {
-  metric: string;
-  label: string;
-  thresholds: number[];
-  bucketNames: string[];
-}
-
-export interface CoachingRule {
-  metric: string;
-  op: ">=" | "<=" | ">" | "<" | "==";
-  threshold?: number;
-  relativeToGlobalMax?: number;
-  message: string;
-}
-
 export interface PolicyConfig {
   forbiddenPatterns: string[];
   commentPrefix?: string;
@@ -137,20 +122,12 @@ export interface ScorerConfig {
 }
 
 export interface VerifierConfig {
-  /** 可选自定义验证命令模板（逃生舱；标准模式由框架直接调度 solver + scorer，无需填写） */
-  command?: string[];
-  /** 可选自定义 Agent 自测命令模板（缺省时由框架自动生成 `bun src/cli.ts verify ...`） */
-  selfTestCommand?: string;
-  stage1Budget: number;
-  stage1Seeds: string;
-  stage1PruneRatio: number;
-  stage1PruneAbsMargin: number;
+  selfTestSeeds: string;
   fullBudget: number;
   fullSeeds: string;
   selfTestBudget: number;
   maxEvalConcurrency: number;
   artifactFilename?: string;
-  extraVars: Record<string, string>;
 }
 
 export type IslandMode = "explore" | "deepen" | "simplify" | "refresh" | "refine" | "breaker";
@@ -175,7 +152,7 @@ export interface SynthesisSpec {
 
 /**
  * 极简问题契约：只描述「问题是什么」与「如何客观验解」。
- * baselineFile / islands / coachingRules / synthesisVariants 均为可选，
+ * baselineFile / islands / synthesisVariants 均为可选，
  * 缺省时完全由框架的 Scout + Bootstrap + Meta-Director Agent 从零动态生成并演化。
  */
 export interface ProblemConfig {
@@ -197,8 +174,6 @@ export interface ProblemConfig {
   scorer?: ScorerConfig;
   verifier: VerifierConfig;
   policy: PolicyConfig;
-  mapElitesAxes: MapElitesAxis[];
-  coachingRules: CoachingRule[];
   islands: IslandSpec[];
   synthesisVariants: SynthesisSpec[];
 }
@@ -320,7 +295,6 @@ export interface Individual {
   parentIds: string[];
   migrantIds: string[];
   valid: boolean;
-  stage1Passed: boolean;
   error: string;
   algorithmName: string;
   hypothesis: string;
@@ -412,7 +386,6 @@ export interface RunSettings {
   synthesisAgent: string;
   agentsSummary: string;
   agentSelfTestBudget: number;
-  evalStage1Budget: number;
   evalFullBudget: number;
   evalSeeds: string;
   maxEvalConcurrency: number;
@@ -471,7 +444,7 @@ export interface AgentOutput {
 }
 
 export interface AgentPresetConfig {
-  type: "claude" | "codex" | "dsh" | "custom" | "antigravity";
+  type: "claude" | "codex" | "dsh" | "antigravity";
   binary?: string;
   model?: string;
   effort?: string;
@@ -484,9 +457,6 @@ export interface AgentPresetConfig {
   approveForMe?: boolean;
   dangerouslyBypass?: boolean;
   patches?: string[];
-  command?: string[];
-  stdinPrompt?: boolean;
-  inlineJsonInstructions?: boolean;
   timeoutSecs?: number;
   /** 可选阶段超时倍率（如慢思考重推理模型可设为 1.2~1.5，快模型可设为 0.8，默认 1.0） */
   timeoutScale?: number;

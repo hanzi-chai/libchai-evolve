@@ -1,4 +1,4 @@
-/** 可插拔 Agent 后端：Claude Code、Codex、DSH、自定义 CLI 与 Antigravity。 */
+/** 可插拔 Agent 后端：Claude Code、Codex、DSH 与 Antigravity。 */
 
 import fs from "node:fs";
 import os from "node:os";
@@ -11,7 +11,6 @@ import {
   extractJsonObject,
   ROOT_DIR,
   readJsonIfExists,
-  renderTemplate,
   runSubprocess,
   Semaphore,
   whichBinary,
@@ -463,109 +462,6 @@ export class DshBackend implements AgentBackend {
   }
 }
 
-export class CustomCommandBackend implements AgentBackend {
-  readonly name: string;
-  readonly backendType = "custom" as const;
-  readonly needsInlineJsonInstructions: boolean;
-  private readonly cfg: AgentPresetConfig;
-
-  constructor(name: string, cfg: AgentPresetConfig) {
-    this.name = name;
-    this.cfg = cfg;
-    this.needsInlineJsonInstructions = cfg.inlineJsonInstructions ?? true;
-  }
-
-  checkHealth(): { ok: boolean; message: string } {
-    const cmd = this.cfg.command ?? [];
-    if (cmd.length === 0) return { ok: false, message: "Empty command template" };
-    const resolved = whichBinary(cmd[0]);
-    if (!resolved) return { ok: false, message: `Executable '${cmd[0]}' not found` };
-    return { ok: true, message: `custom command using ${resolved}` };
-  }
-
-  async run(task: AgentTask, signal?: AbortSignal): Promise<AgentOutput> {
-    const t0 = performance.now();
-    ensureDir(task.workDir);
-    fs.writeFileSync(task.promptPath, task.prompt, "utf-8");
-    const schemaPath = path.join(task.workDir, "output_schema.json");
-    writeJsonAtomic(schemaPath, task.schema);
-
-    const vars: Record<string, string> = {
-      prompt_file: task.promptPath,
-      schema_file: schemaPath,
-      result_file: task.resultFile,
-      candidate_path: task.candidatePath,
-      work_dir: task.workDir,
-      cwd: task.cwd,
-      role: task.role,
-      task_id: task.taskId,
-    };
-    const cmd = (this.cfg.command ?? []).map((tok) => renderTemplate(tok, vars));
-
-    const stdoutLog = path.join(task.workDir, "agent_stdout.log");
-    const stderrLog = path.join(task.workDir, "agent_stderr.log");
-    const res = await runSubprocess({
-      cmd,
-      cwd: task.cwd,
-      stdinText: this.cfg.stdinPrompt ? task.prompt : undefined,
-      env: expandEnvMap(this.cfg.env),
-      timeoutSecs: this.cfg.timeoutSecs ?? 1800,
-      signal,
-      stdoutLogPath: stdoutLog,
-      stderrLogPath: stderrLog,
-    });
-    const elapsedSecs = (performance.now() - t0) / 1000;
-
-    if (res.aborted) {
-      return {
-        ok: false,
-        agentName: this.name,
-        data: {},
-        error: `Custom agent '${this.name}' 任务因达到墙钟预算截止而取消`,
-        elapsedSecs,
-        rawStdoutPath: stdoutLog,
-        rawStderrPath: stderrLog,
-      };
-    }
-
-    if (res.timedOut) {
-      return {
-        ok: false,
-        agentName: this.name,
-        data: {},
-        error: `Custom agent '${this.name}' timed out after ${this.cfg.timeoutSecs ?? 1800}s`,
-        elapsedSecs,
-        rawStdoutPath: stdoutLog,
-        rawStderrPath: stderrLog,
-      };
-    }
-
-    const parsed = readJsonIfExists(task.resultFile) ?? extractJsonObject(res.stdout) ?? {};
-    if (res.code !== 0 && !fs.existsSync(task.candidatePath)) {
-      return {
-        ok: false,
-        agentName: this.name,
-        data: parsed,
-        error: `Custom agent '${this.name}' exited ${res.code}: ${(res.stderr || res.stdout).trim().slice(0, 300)}`,
-        elapsedSecs,
-        rawStdoutPath: stdoutLog,
-        rawStderrPath: stderrLog,
-      };
-    }
-
-    writeJsonAtomic(task.resultFile, parsed);
-    return {
-      ok: true,
-      agentName: this.name,
-      data: parsed,
-      error: "",
-      elapsedSecs,
-      rawStdoutPath: stdoutLog,
-      rawStderrPath: stderrLog,
-    };
-  }
-}
-
 export class AntigravityBackend implements AgentBackend {
   readonly name: string;
   readonly backendType = "antigravity" as const;
@@ -587,7 +483,7 @@ export class AntigravityBackend implements AgentBackend {
   async run(_task: AgentTask): Promise<AgentOutput> {
     throw new Error(
       "The 'antigravity' backend executes inside Antigravity `run_workflow` using `antigravity/workflow.py`. " +
-        "For terminal runs, select `--agent claude`, `--agent codex`, `--agent dsh`, or a custom backend in `agents.json`.",
+        "For terminal runs, select `--agent claude`, `--agent codex`, or `--agent dsh` in `agents.json`.",
     );
   }
 }
@@ -603,9 +499,6 @@ export function buildBackend(name: string, cfg: AgentPresetConfig): AgentBackend
       break;
     case "dsh":
       backend = new DshBackend(name, cfg);
-      break;
-    case "custom":
-      backend = new CustomCommandBackend(name, cfg);
       break;
     case "antigravity":
       backend = new AntigravityBackend(name, cfg);

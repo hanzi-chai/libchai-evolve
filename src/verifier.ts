@@ -8,16 +8,91 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { summarizeTelemetry } from "./ime-diagnostics.ts";
+import type { IslandDB } from "./archive.ts";
 import { checkCandidatePolicy, isObjectiveBetter } from "./problem.ts";
 import { compileRustSolver, runRustSolverSeed, type SolverMeta } from "./rust-runner.ts";
-import { computeSolutionFileDistance } from "./solution-pool.ts";
-import type { EvalReport, ProblemConfig, ProblemScorerModule, SolutionScoreResult } from "./types.ts";
-import { formatMetricValue, Semaphore } from "./utils.ts";
+import { computeSolutionFileDistance, type SolutionPool } from "./solution-pool.ts";
+import type {
+  EvalReport,
+  Individual,
+  ProblemConfig,
+  ProblemScorerModule,
+  SolutionScoreResult,
+} from "./types.ts";
+import {
+  ensureDir,
+  formatMetricValue,
+  RESULTS_DIR,
+  runSubprocess,
+  Semaphore,
+  writeJsonAtomic,
+} from "./utils.ts";
 
 function roundTo(val: number, digits: number): number {
   const f = 10 ** digits;
   return Math.round(val * f) / f;
+}
+
+export interface TelemetryDiagnostic {
+  solveElapsedSecs: number;
+  iterations: number;
+  itersPerSec: number;
+  movesEvaluated: number;
+  movesPerSec: number;
+  movesPerIter: number;
+  telemetryWarning?: string;
+  lastImprovementSecs: number;
+  stagnantFraction: number;
+  trajectorySample: Array<[number, number]>;
+}
+
+/** 从 SolverMeta 提取标准化的吞吐、外层迭代速率、停滞率及遥测口径异常自检。 */
+export function summarizeTelemetry(meta?: SolverMeta): TelemetryDiagnostic | undefined {
+  if (!meta) return undefined;
+  const elapsed = Number(meta.elapsed_secs ?? 0);
+  const iterations = Number(meta.iterations ?? 0);
+  const moves = Number(meta.moves_evaluated ?? 0);
+  const traj = meta.trajectory ?? [];
+  let lastImproveSec = 0;
+  if (traj.length > 0) {
+    let bestSeen = traj[0][1];
+    lastImproveSec = traj[0][0];
+    for (let i = 1; i < traj.length; i++) {
+      if (traj[i][1] < bestSeen) {
+        bestSeen = traj[i][1];
+        lastImproveSec = traj[i][0];
+      }
+    }
+  }
+  const stride = Math.max(1, Math.floor(traj.length / 10));
+  const sampled = traj.filter((_, idx) => idx % stride === 0);
+  if (traj.length > 0) sampled.push(traj[traj.length - 1]);
+
+  const movesPerSec = elapsed > 0 ? roundTo(moves / elapsed, 1) : 0;
+  const itersPerSec = elapsed > 0 ? roundTo(iterations / elapsed, 1) : 0;
+  const movesPerIter = iterations > 0 ? roundTo(moves / iterations, 2) : 0;
+
+  let telemetryWarning: string | undefined;
+  if (movesPerSec > 20_000_000 && itersPerSec > 0 && movesPerIter >= 20) {
+    telemetryWarning = `口径疑似虚高（moves/iter=${movesPerIter}x）：可能将内部元素循环计入了 moves_evaluated，真实外层仅 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s`;
+  } else if (movesPerSec > 0 && itersPerSec > 0 && movesPerIter < 0.5) {
+    telemetryWarning = `口径疑似偏窄（moves/iter=${movesPerIter}x）：moves_evaluated 可能仅计了外层轮次（外层 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s）`;
+  } else if (movesPerSec > 80_000_000 && iterations <= 0) {
+    telemetryWarning = `吞吐极高（${Math.round(movesPerSec).toLocaleString("en-US")}/s）且未上报 iterations，请核查 moves_evaluated 口径`;
+  }
+
+  return {
+    solveElapsedSecs: roundTo(elapsed, 4),
+    iterations,
+    itersPerSec,
+    movesEvaluated: moves,
+    movesPerSec,
+    movesPerIter,
+    telemetryWarning,
+    lastImprovementSecs: roundTo(lastImproveSec, 3),
+    stagnantFraction: elapsed > 0 ? roundTo(Math.max(0, elapsed - lastImproveSec) / elapsed, 3) : 0,
+    trajectorySample: sampled,
+  };
 }
 
 const scorerCache = new Map<string, ProblemScorerModule>();
@@ -579,4 +654,177 @@ export async function verifyCandidate(opts: {
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
+}
+
+function parseSeedList(seeds: string): number[] {
+  const parsed = seeds
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter(Number.isFinite);
+  return parsed.length > 0 ? parsed : [101];
+}
+
+/** 面向演化批次的官方单候选验证包装（策略检查 -> 内置 verifyCandidate -> 落盘 JSON） */
+export async function runOfficialVerifier(opts: {
+  problem: ProblemConfig;
+  candidatePath: string;
+  budget: number;
+  seeds: string;
+  jsonOut: string;
+  artifactOut: string | null;
+  collectAllArtifactsDir?: string | null;
+  initSolutionPath?: string | null;
+  warmEvalInitPath?: string | null;
+  warmEvalBaseObjective?: number | null;
+  warmEvalMatePath?: string | null;
+  warmEvalPoolDir?: string | null;
+  seedConcurrency?: number;
+  allowMultithread?: boolean;
+  frameworkHardLineLimit?: number;
+  signal?: AbortSignal;
+  sem: Semaphore;
+}): Promise<{ report: EvalReport; summary: string }> {
+  const policyErr = checkCandidatePolicy(opts.problem, opts.candidatePath, opts.frameworkHardLineLimit, {
+    allowMultithread: opts.allowMultithread,
+  });
+  if (policyErr !== null) {
+    const errReport: EvalReport = { valid: false, stage: "policy", error: policyErr };
+    writeJsonAtomic(opts.jsonOut, errReport);
+    return { report: errReport, summary: `[验证失败 - policy]\n错误：${policyErr}` };
+  }
+
+  ensureDir(path.dirname(opts.jsonOut));
+  const report = await opts.sem.withPermit(() =>
+    verifyCandidate({
+      problem: opts.problem,
+      candidatePath: opts.candidatePath,
+      timeBudget: opts.budget,
+      seeds: parseSeedList(opts.seeds),
+      threads: 1,
+      seedConcurrency: opts.seedConcurrency,
+      initSolutionPath: opts.initSolutionPath,
+      warmEvalInitPath: opts.warmEvalInitPath,
+      warmEvalBaseObjective: opts.warmEvalBaseObjective,
+      warmEvalMatePath: opts.warmEvalMatePath,
+      warmEvalPoolDir: opts.warmEvalPoolDir,
+      saveArtifactTo: opts.artifactOut,
+      collectAllArtifactsDir: opts.collectAllArtifactsDir,
+      checkPolicy: false,
+      allowMultithread: opts.allowMultithread,
+      signal: opts.signal,
+    }),
+  );
+  writeJsonAtomic(opts.jsonOut, report);
+  return { report, summary: String(report.summary || report.error || "") };
+}
+
+/** 最佳努力运行 Agent 自建诊断脚本 `run_dir/tools/diagnose.ts <artifact>`，绝不影响官方评分。 */
+export async function runCustomDiagnoseTool(db: IslandDB, artifactPath: string | null): Promise<string> {
+  if (!artifactPath || !fs.existsSync(artifactPath)) return "";
+  if (!fs.existsSync(db.diagnoseToolPath)) return "";
+  const res = await runSubprocess({
+    cmd: ["bun", db.diagnoseToolPath, artifactPath],
+    cwd: db.problem.problemDir,
+    timeoutSecs: 15,
+  });
+  if (res.code !== 0 || res.timedOut) return "";
+  return res.stdout.trim().slice(0, 3000);
+}
+
+/** 批量官方验证（直跑正式预算，实时吸收解池并运行自建诊断工具） */
+export async function evaluateBatch(opts: {
+  db: IslandDB;
+  candidates: Individual[];
+  log: (msg: string) => void;
+  pool?: SolutionPool;
+  startedAtMs?: number;
+  seedConcurrency?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { db, candidates, log, pool, startedAtMs, seedConcurrency, signal } = opts;
+  const problem = db.problem;
+  const cfg = db.config;
+  const sem = new Semaphore(cfg.maxEvalConcurrency);
+  const problemResultsDir = path.join(RESULTS_DIR, problem.name);
+  const elapsedSecs = () => (startedAtMs ? Math.max(0, (Date.now() - startedAtMs) / 1000) : 0);
+
+  log(
+    `官方正式验证（budget=${cfg.evalFullBudget}s, seeds=${cfg.evalSeeds}, 并发=${cfg.maxEvalConcurrency}）评估 ${candidates.length} 个候选...`,
+  );
+
+  const fullResults = await Promise.all(
+    candidates.map(async (ind) => {
+      const cdir = path.dirname(ind.codePath);
+      const fullJson = path.join(cdir, "eval_full.json");
+      const artOut = problem.verifier.artifactFilename
+        ? path.join(cdir, problem.verifier.artifactFilename)
+        : null;
+      const collectDir = pool ? path.join(cdir, "eval_artifacts") : null;
+      const curChampion = cfg.goal === "solution" && pool ? pool.bestSolution() : null;
+      const curMate = curChampion && pool ? pool.sampleDistinctMate(curChampion.id) : null;
+      const { report, summary } = await runOfficialVerifier({
+        problem,
+        candidatePath: ind.codePath,
+        budget: cfg.evalFullBudget,
+        seeds: cfg.evalSeeds,
+        jsonOut: fullJson,
+        artifactOut: artOut,
+        collectAllArtifactsDir: collectDir,
+        warmEvalInitPath: curChampion?.filePath ?? null,
+        warmEvalBaseObjective: curChampion?.objective ?? null,
+        warmEvalMatePath: curMate?.filePath ?? null,
+        warmEvalPoolDir: curChampion && pool ? pool.activePoolDir : null,
+        seedConcurrency: curChampion ? Math.max(3, seedConcurrency ?? 1) : seedConcurrency,
+        allowMultithread: cfg.allowMultithread,
+        frameworkHardLineLimit: cfg.codeLineHardLimit,
+        signal,
+        sem,
+      });
+
+      if (pool && report.valid && Array.isArray(report.collected_artifacts)) {
+        for (const art of report.collected_artifacts) {
+          const adm = pool.admit({
+            solutionPath: art.path,
+            objective: art.objective,
+            metrics: art.metrics ?? {},
+            sourceAlgorithmId: ind.id,
+            sourceAlgorithmName: ind.algorithmName || ind.islandSlug,
+            sourceMode: art.warmStart ? "warm" : "eval",
+            parentSolutionId: art.warmStart ? curChampion?.id : undefined,
+            seed: art.seed,
+            elapsedWallSecs: elapsedSecs(),
+          });
+          if (adm.isNewBest) {
+            log(
+              `  ★ [验证阶段刷新全局最优解!] ${adm.previousBestObjective ?? "-"} -> ${art.objective}（来源=${ind.id}, mode=${art.warmStart ? "warm" : "eval"}, seed=${art.seed}）`,
+            );
+          }
+        }
+      }
+
+      const customDiag = report.valid ? await runCustomDiagnoseTool(db, artOut) : "";
+      if (customDiag) {
+        fs.writeFileSync(path.join(cdir, "custom_diagnose.txt"), `${customDiag}\n`, "utf-8");
+      }
+      return { ind, report, summary, fullJson, artOut, customDiag };
+    }),
+  );
+
+  for (const { ind, report, summary, fullJson, artOut, customDiag } of fullResults) {
+    db.populateFromEvalReport(ind, report, summary, fullJson, artOut, customDiag);
+    db.add(ind);
+    if (ind.valid) {
+      log(
+        `  [正式通过] ${ind.id} [${ind.agentName}]（${ind.algorithmName || ind.islandSlug}）: ${db.formatBriefMetrics(ind)}`,
+      );
+      if (cfg.recordToLedger) {
+        db.recordToProblemLedger(ind, problemResultsDir);
+      }
+    } else {
+      log(`  [正式失败] ${ind.id}: ${ind.error.slice(0, 160)}`);
+    }
+  }
+
+  db.syncChampionFiles(cfg.syncBestToTarget);
+  db.writeMarkdownReport();
 }
