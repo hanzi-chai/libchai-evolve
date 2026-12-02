@@ -17,7 +17,16 @@
     "codex": {
       "type": "codex",
       "binary": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
+      "sandbox": "workspace-write",
+      "approveForMe": true,
+      "timeoutSecs": 1800,
+      "extraArgs": []
+    },
+    "codex_astra": {
+      "type": "codex",
+      "binary": "codex",
+      "model": "gpt-6.2-astra",
       "sandbox": "workspace-write",
       "approveForMe": true,
       "timeoutSecs": 1800,

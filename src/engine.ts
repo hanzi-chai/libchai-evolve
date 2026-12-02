@@ -1590,6 +1590,7 @@ async function registerIndToFoundry(
     name: ind.algorithmName || ind.islandSlug,
     codePath: ind.codePath,
     role: roleOverride ?? mapIslandModeToFoundryRole(spec?.mode),
+    evalPrimaryMetric: ind.primaryMetric,
     evalScalingGain2x: ind.scalingGain2x ?? null,
   });
 }
@@ -1607,6 +1608,7 @@ async function registerImportedToFoundry(
       name: `[导入] ${imp.algorithmName}`,
       codePath: imp.codePath,
       role: "general",
+      evalPrimaryMetric: imp.originPrimaryMetric,
     });
     if (ok) registeredSig?.set(imp.id, sig);
   }
@@ -2127,10 +2129,12 @@ export async function runStandaloneSolve(opts: {
   problem: ProblemConfig;
   algorithmPaths: string[];
   fromRunDir?: string;
+  initFromRunDir?: string;
   initSolutionPaths?: string[];
   wallBudgetSecs: number;
   cores: number;
   poolSize?: number;
+  coldRatio?: number;
   outDir?: string;
   log?: (msg: string) => void;
 }): Promise<{ outDir: string; pool: SolutionPool; summary: FoundrySummary }> {
@@ -2153,7 +2157,8 @@ export async function runStandaloneSolve(opts: {
 
   for (let i = 0; i < opts.algorithmPaths.length; i++) {
     const p = path.resolve(opts.algorithmPaths[i]);
-    addAlgoFile(`algo_${i}_${path.basename(p, path.extname(p))}`, path.basename(p), p, "general");
+    const dirLabel = sanitizeSlug(path.basename(path.dirname(p)), `algo_${i}`);
+    addAlgoFile(`a${i}_${dirLabel}`, dirLabel, p, "general");
   }
 
   const initPaths = [...(opts.initSolutionPaths ?? [])];
@@ -2173,6 +2178,14 @@ export async function runStandaloneSolve(opts: {
       }
     }
     initPaths.push(...collectSolutionFilesFromSources(fromDirs));
+  }
+  if (opts.initFromRunDir) {
+    const initDirs = opts.initFromRunDir
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((d) => path.resolve(d));
+    initPaths.push(...collectSolutionFilesFromSources(initDirs));
   }
 
   if (algoInputs.length === 0) {
@@ -2214,11 +2227,13 @@ export async function runStandaloneSolve(opts: {
     deadlineAtMs,
     maxCores: opts.cores,
     initialTargetCores: opts.cores,
+    coldRatio: opts.coldRatio,
     log,
   });
 
+  const coldTag = opts.coldRatio !== undefined ? `，冷启占比=${Math.round(opts.coldRatio * 100)}%` : "";
   log(
-    `启动独立多核求解（问题=${opts.problem.name}，${opts.cores} 核 × ${formatDurationSecs(opts.wallBudgetSecs)}，候选算法=${algoInputs.length} 个，初始池=${pool.size} 个）`,
+    `启动独立多核求解（问题=${opts.problem.name}，${opts.cores} 核 × ${formatDurationSecs(opts.wallBudgetSecs)}${coldTag}，候选算法=${algoInputs.length} 个，初始池=${pool.size} 个）`,
   );
   for (const a of algoInputs) {
     await foundry.registerAlgorithm(a);

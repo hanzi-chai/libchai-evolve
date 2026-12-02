@@ -115,7 +115,9 @@ function printHelp(): void {
 常用 \`solve\` 选项:
   --algorithms <csv>            逗号分隔的一个或多个候选求解器文件路径（别名 --algorithm）
   --from-run <dir_csv>          自动导入一个或多个历史演化运行目录的精英算法与已有解池（逗号分隔）
+  --init-from-run <dir_csv>     可选，仅从历史运行目录导入初始解池（不导入其算法）
   --init <csv>                  可选，逗号分隔的初始解文件路径
+  --cold-ratio <0..1>           可选，指定冷启动比例（如 1.0=纯冷启、0.5=冷热各半；默认自适应）
   --cores <N>                   使用 CPU 核数（默认 8）
   --wall-budget <duration>      总墙钟时间预算（默认 30m，支持 3600 / 1h / 24h）
   --pool-size <N>               精英解池容量（默认 24）
@@ -461,7 +463,9 @@ async function cmdSolve(argv: string[]): Promise<number> {
       algorithms: { type: "string" },
       algorithm: { type: "string" },
       "from-run": { type: "string" },
+      "init-from-run": { type: "string" },
       init: { type: "string" },
+      "cold-ratio": { type: "string" },
       cores: { type: "string", default: "8" },
       "wall-budget": { type: "string", default: "30m" },
       "pool-size": { type: "string", default: "24" },
@@ -489,14 +493,21 @@ async function cmdSolve(argv: string[]): Promise<number> {
   const wallBudgetSecs = parseDurationSecs(values["wall-budget"] ?? "30m");
   const poolSize = Math.max(4, Number(values["pool-size"] ?? "24"));
 
+  const coldRatio =
+    values["cold-ratio"] !== undefined && Number.isFinite(Number(values["cold-ratio"]))
+      ? Number(values["cold-ratio"])
+      : undefined;
+
   const res = await runStandaloneSolve({
     problem,
     algorithmPaths,
     fromRunDir: values["from-run"],
+    initFromRunDir: values["init-from-run"],
     initSolutionPaths: initPaths,
     wallBudgetSecs,
     cores,
     poolSize,
+    coldRatio,
     outDir: values["out-dir"],
   });
 

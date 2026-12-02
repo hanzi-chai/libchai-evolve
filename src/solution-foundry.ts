@@ -52,6 +52,7 @@ interface CompiledFoundryAlgo {
   supportsInitDir: boolean;
   warmSuccessCount: number;
   warmFailCount: number;
+  evalPrimaryMetric: number | null;
   evalScalingGain2x: number | null;
   coldLevel: number;
   warmLevel: number;
@@ -82,6 +83,8 @@ export interface FoundryOptions {
   initialTargetCores?: number;
   threadsPerWorker?: number;
   baseEvalLevel?: number;
+  /** 可选覆盖冷启动比例（0..1，如 1.0 表示纯冷启探索、0.5 表示冷热各半） */
+  coldRatio?: number;
   log?: (msg: string) => void;
 }
 
@@ -119,6 +122,7 @@ export class SolutionFoundry {
   readonly maxCores: number;
   readonly threadsPerWorker: number;
   readonly baseEvalLevel: number;
+  readonly coldRatio?: number;
   private readonly log: (msg: string) => void;
 
   private scorer: ProblemScorerModule | null = null;
@@ -152,6 +156,10 @@ export class SolutionFoundry {
     this.maxCores = Math.max(1, opts.maxCores);
     this.threadsPerWorker = Math.max(1, opts.threadsPerWorker ?? 1);
     this.baseEvalLevel = opts.baseEvalLevel ?? 0;
+    this.coldRatio =
+      typeof opts.coldRatio === "number" && Number.isFinite(opts.coldRatio)
+        ? Math.max(0, Math.min(1, opts.coldRatio))
+        : undefined;
     this.targetCores = Math.min(this.maxCores, Math.max(0, opts.initialTargetCores ?? this.maxCores));
     this.log = opts.log ?? console.log;
     ensureDir(this.binsDir);
@@ -195,12 +203,14 @@ export class SolutionFoundry {
     codePath: string;
     role?: FoundryAlgoRole;
     supportsWarmStart?: boolean;
+    evalPrimaryMetric?: number | null;
     evalScalingGain2x?: number | null;
   }): Promise<boolean> {
     const existing = this.algorithms.get(opts.id);
     if (existing) {
       if (opts.name && opts.name !== opts.id) existing.name = opts.name;
       if (opts.role) existing.role = opts.role;
+      if (opts.evalPrimaryMetric !== undefined) existing.evalPrimaryMetric = opts.evalPrimaryMetric;
       if (opts.evalScalingGain2x !== undefined) {
         existing.evalScalingGain2x = opts.evalScalingGain2x;
         if (existing.runs < 3 && opts.evalScalingGain2x !== null && opts.evalScalingGain2x <= 1.0) {
@@ -243,6 +253,7 @@ export class SolutionFoundry {
       supportsInitDir: srcText.includes("--init-dir"),
       warmSuccessCount: 0,
       warmFailCount: 0,
+      evalPrimaryMetric: opts.evalPrimaryMetric ?? null,
       evalScalingGain2x: opts.evalScalingGain2x ?? null,
       coldLevel: initLevel,
       warmLevel: initLevel,
@@ -397,23 +408,46 @@ export class SolutionFoundry {
   }
 
   private maybeRetireBaseline(): void {
-    const base = this.algorithms.get("baseline");
-    if (!base || base.pruned) return;
-    const activeEvolved = Array.from(this.algorithms.values()).filter((a) => a.id !== "baseline" && !a.pruned);
-    if (activeEvolved.length < 3) return;
     const dir = this.problem.objective.direction;
-    const matched =
-      base.bestObjective === null ||
-      activeEvolved.some(
-        (a) => a.bestObjective !== null && orientMetric(dir, a.bestObjective) <= orientMetric(dir, base.bestObjective!),
-      );
-    if (this.sprintMode || (activeEvolved.length >= 4 && matched)) {
-      base.pruned = true;
-      this.log(`  [Foundry 交棒] 已有 ${activeEvolved.length} 个演化算法接管，暖池 baseline 自动退场。`);
+    const base = this.algorithms.get("baseline");
+    const activeEvolved = Array.from(this.algorithms.values()).filter(
+      (a) => a.id !== "baseline" && !a.id.startsWith("imp_") && !a.pruned,
+    );
+    if (base && !base.pruned && activeEvolved.length >= 3) {
+      const matched =
+        base.bestObjective === null ||
+        activeEvolved.some(
+          (a) => a.bestObjective !== null && orientMetric(dir, a.bestObjective) <= orientMetric(dir, base.bestObjective!),
+        );
+      if (this.sprintMode || (activeEvolved.length >= 4 && matched)) {
+        base.pruned = true;
+        this.log(`  [Foundry 交棒] 已有 ${activeEvolved.length} 个新演化算法接管，暖池 baseline 自动退场。`);
+      }
+    }
+
+    // 历史导入算法反先发占坑：当本轮已有 >=4 个活跃新演化算法时，连续 6 次零有效产出的滞后 imp_* 自动交棒退场
+    if (activeEvolved.length < 4) return;
+    const champ = this.champAlgorithmId ? this.algorithms.get(this.champAlgorithmId) : undefined;
+    const bestSolAlgo = this.pool.bestSolution()?.sourceAlgorithmId;
+    for (const a of this.algorithms.values()) {
+      if (a.pruned || !a.id.startsWith("imp_")) continue;
+      if (a.id === bestSolAlgo || a.bestImprovements > 0) continue;
+      if (a.runs < 10 || a.recentEffectiveHits.length < 6) continue;
+      const last6Zero = a.recentEffectiveHits.slice(-6).every((h) => h === 0);
+      if (!last6Zero) continue;
+      const strictlyBeatsChamp =
+        champ?.evalPrimaryMetric !== null &&
+        champ?.evalPrimaryMetric !== undefined &&
+        a.evalPrimaryMetric !== null &&
+        isObjectiveBetter(dir, a.evalPrimaryMetric, champ.evalPrimaryMetric);
+      if (!strictlyBeatsChamp) {
+        a.pruned = true;
+        this.log(`  [Foundry 导入交棒] ${a.id}（近 6 次零有效产出且已被新演化算法赶超），自动休眠让出核数。`);
+      }
     }
   }
 
-  /** 第一性原理 4 项精简调度：近期回报 + 近期热改率 + 逼近池最优质量分 + UCB 探索 */
+  /** 第一性原理 4 项精简调度：近期回报 + 近期热改率 + 近期活跃衰减质量分 + UCB 探索（保障官方冠军与新算法不被旧占坑者饿死） */
   private selectAlgorithm(): CompiledFoundryAlgo {
     const allList = Array.from(this.algorithms.values());
     if (allList.length === 1) return allList[0];
@@ -421,8 +455,8 @@ export class SolutionFoundry {
     const list = active.length > 0 ? active : allList;
     if (list.length === 1) return list[0];
 
-    // 新算法至少保证 4 次试用，官方冠军至少 6 次试用
-    const coldNew = list.filter((a) => a.runs < (a.id === this.champAlgorithmId ? 6 : 4));
+    // 新算法至少保证 4 次试用，官方冠军至少 8 次试用（防止尾声才出炉的融合冠军来不及升挡）
+    const coldNew = list.filter((a) => a.runs < (a.id === this.champAlgorithmId ? 8 : 4));
     if (coldNew.length > 0) return coldNew[Math.floor(Math.random() * coldNew.length)];
 
     const totalRuns = Math.max(1, this.totalWorkersRuns);
@@ -436,6 +470,10 @@ export class SolutionFoundry {
         const diff = Math.max(0, orientMetric(dir, a.bestObjective) - orientMetric(dir, bestPoolObj));
         quality = 1 / (1 + diff / Math.max(1, Math.abs(bestPoolObj) * 0.05 + 1));
       }
+      // 近期活跃度衰减：已跑 >=10 次但近期零有效产出的旧占坑者平滑交出历史极值红利，杜绝陈旧最佳解永久霸核
+      const recentActive = meanOf(a.recentEffectiveHits) ?? 0.5;
+      const freshness = a.runs >= 10 ? 0.35 + 0.65 * Math.min(1, recentActive * 3) : 1.0;
+      quality *= freshness;
       const ucb = Math.sqrt(((this.sprintMode ? 0.35 : 0.7) * Math.log(totalRuns + 1)) / (a.runs + 1));
       return recentReward * 2.0 + recentWarm * (this.sprintMode ? 1.4 : 1.0) + quality * 1.1 + ucb;
     });
@@ -443,6 +481,13 @@ export class SolutionFoundry {
     let candIndices = list.map((_, i) => i);
     if (this.sprintMode && list.length > 4 && Math.random() < 0.85) {
       candIndices = [...candIndices].sort((a, b) => scores[b] - scores[a]).slice(0, 4);
+      // 冲刺 Top-4 硬保障：官方校准冠军若在活跃列表中且未入 Top-4，保底占领第 4 槽位
+      if (this.champAlgorithmId) {
+        const champIdx = list.findIndex((a) => a.id === this.champAlgorithmId);
+        if (champIdx >= 0 && !candIndices.includes(champIdx)) {
+          candIndices[candIndices.length - 1] = champIdx;
+        }
+      }
     }
     const temp = this.sprintMode ? 0.25 : 0.45;
     const maxScore = Math.max(...candIndices.map((i) => scores[i]));
@@ -470,7 +515,8 @@ export class SolutionFoundry {
     const nextBucket = algo.levelStats.get(nextLv)?.[mode];
     const stagnantSecs = Math.max(0, this.elapsedWallSecs() - this.pool.lastImprovedWallSecs);
 
-    const minBeforeProbe = mode === "cold" && algo.evalScalingGain2x !== null && algo.evalScalingGain2x >= 5 ? 2 : 3;
+    const minBeforeProbe =
+      mode === "cold" && algo.evalScalingGain2x !== null && algo.evalScalingGain2x >= 4 ? 2 : 3;
     if (
       nextLv <= probeMax &&
       (wantHighSlot || nextLv < 2) &&
@@ -579,10 +625,19 @@ export class SolutionFoundry {
     const severeStagnant = stagnantSecs > budgetLevelToSecs(Math.max(1, this.baseEvalLevel + 3));
 
     const canWarm = algo.supportsWarmStart && this.pool.size > 0;
-    let warmProb = wantHighSlot ? (deepStagnant ? 0.38 : 0.48) : 0.6;
-    if (algo.role === "breaker") warmProb = wantHighSlot && severeStagnant ? 0.7 : 0.86;
-    else if (algo.role === "refine") warmProb = wantHighSlot && severeStagnant ? 0.6 : 0.8;
-    else if (algo.role === "explore") warmProb = wantHighSlot ? 0.22 : 0.32;
+    let warmProb =
+      this.coldRatio !== undefined
+        ? 1 - this.coldRatio
+        : wantHighSlot
+          ? deepStagnant
+            ? 0.38
+            : 0.48
+          : 0.6;
+    if (this.coldRatio === undefined) {
+      if (algo.role === "breaker") warmProb = wantHighSlot && severeStagnant ? 0.7 : 0.86;
+      else if (algo.role === "refine") warmProb = wantHighSlot && severeStagnant ? 0.6 : 0.8;
+      else if (algo.role === "explore") warmProb = wantHighSlot ? 0.22 : 0.32;
+    }
 
     const mode: "cold" | "warm" = canWarm && Math.random() < warmProb ? "warm" : "cold";
     const budgetLevel = this.chooseBudgetLevel(algo, mode, wantHighSlot);
