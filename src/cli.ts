@@ -33,7 +33,13 @@ import { listProblems, loadProblem } from "./problem.ts";
 import type { FoundryAlgoRole } from "./solution-foundry.ts";
 import { SolutionPool } from "./solution-pool.ts";
 import type { EvolutionGoal, EvolutionMode, PersistedState, SolutionPoolState } from "./types.ts";
-import { formatDurationSecs, parseDurationSecs, readJsonIfExists, writeJsonAtomic } from "./utils.ts";
+import {
+  formatDurationSecs,
+  parseDurationSecs,
+  parseLogBudgetLevels,
+  readJsonIfExists,
+  writeJsonAtomic,
+} from "./utils.ts";
 import { formatVerificationSummary, scoreSolutionFile, verifyCandidate } from "./verifier.ts";
 
 function printHelp(): void {
@@ -56,7 +62,7 @@ function printHelp(): void {
 
 常用 \`verify\` 选项:
   --algorithm <file>            待验证的候选算法文件路径（必填，别名 --candidate）
-  --time-budget <sec>           单次运行时间预算秒数（默认采用问题 fullBudget）
+  --time-budget <log2_csv>      以 1 分钟为零点 R0 的 2 进制对数时间级别（60*2^k 秒，如 -3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m；支持逗号分隔多时长如 -2,-1,0，默认 0）
   --seeds <csv>                 随机种子列表，逗号分隔（默认 101）
   --threads <N>                 求解器线程数（默认 1）
   --seed-concurrency <N>        多种子并行验证度（默认 1）
@@ -172,8 +178,19 @@ async function cmdCheckAgent(preset: string, agentsConfig?: string): Promise<num
 }
 
 async function cmdVerify(argv: string[]): Promise<number> {
+  // 允许负数对数参数直接以 `--time-budget -2,-1,0` 形式传入（node:util parseArgs 默认将 `-` 开头的值视为新选项）
+  const normalizedArgv: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const cur = argv[i];
+    if (cur === "--time-budget" && i + 1 < argv.length && /^-\d/.test(argv[i + 1])) {
+      normalizedArgv.push(`--time-budget=${argv[i + 1]}`);
+      i += 1;
+    } else {
+      normalizedArgv.push(cur);
+    }
+  }
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: normalizedArgv,
     allowPositionals: true,
     options: {
       problem: { type: "string", short: "p" },
@@ -193,7 +210,7 @@ async function cmdVerify(argv: string[]): Promise<number> {
 
   const problemRef = values.problem || positionals[0];
   if (!problemRef) {
-    throw new Error("用法：verify <problem> --algorithm <file> [--time-budget 60] [--seeds 101]");
+    throw new Error("用法：verify <problem> --algorithm <file> [--time-budget 0 或 -2,-1,0] [--seeds 101]");
   }
   const candidateRef = values.algorithm || values.candidate;
   if (!candidateRef) {
@@ -201,23 +218,30 @@ async function cmdVerify(argv: string[]): Promise<number> {
   }
 
   const problem = await loadProblem(problemRef);
-  const timeBudget = values["time-budget"] ? Number(values["time-budget"]) : problem.verifier.fullBudget;
-  if (!Number.isFinite(timeBudget) || timeBudget <= 0) {
-    throw new Error(`非法时间预算：--time-budget=${values["time-budget"]}`);
-  }
+  const rawLevels = parseLogBudgetLevels(values["time-budget"] ?? "0");
+  const uniqueLevels = Array.from(new Set(rawLevels)).sort((a, b) => a - b);
+  const primaryLevel = uniqueLevels[uniqueLevels.length - 1];
+  const extraBudgetLevels = uniqueLevels.slice(0, -1);
+
   const seeds = (values.seeds || "101")
     .split(",")
     .map((s) => Number(s.trim()))
     .filter(Number.isFinite);
+  const resolvedSeeds = seeds.length > 0 ? seeds : [101];
   const threads = Number(values.threads ?? "1");
-  const seedConcurrency = values["seed-concurrency"] ? Number(values["seed-concurrency"]) : 1;
+  const defaultConc =
+    uniqueLevels.length > 1 || resolvedSeeds.length > 1
+      ? Math.min(4, resolvedSeeds.length + extraBudgetLevels.length)
+      : 1;
+  const seedConcurrency = values["seed-concurrency"] ? Number(values["seed-concurrency"]) : defaultConc;
   const saveTarget = values["save-artifact"] || values["save-mapping"];
 
   const report = await verifyCandidate({
     problem,
     candidatePath: path.resolve(candidateRef),
-    timeBudget,
-    seeds: seeds.length > 0 ? seeds : [101],
+    timeBudgetLevel: primaryLevel,
+    extraBudgetLevels,
+    seeds: resolvedSeeds,
     threads: Number.isFinite(threads) && threads >= 1 ? threads : 1,
     seedConcurrency: Number.isFinite(seedConcurrency) && seedConcurrency >= 1 ? seedConcurrency : 1,
     initSolutionPath: values.init ? path.resolve(values.init) : null,

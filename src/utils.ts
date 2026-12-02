@@ -92,6 +92,65 @@ export function formatDurationSecs(secs: number): string {
   return `${rem}s`;
 }
 
+/** 统一 2 倍对数时间阶梯（以 1 分钟为零点 R0）：k -> 60 * 2^k 秒（R-3=7.5s, R-2=15s, R-1=30s, R0=1m, R1=2m...） */
+export function budgetLevelToSecs(level: number): number {
+  return Math.round(60 * 2 ** level * 10) / 10;
+}
+
+/** 计算不超过给定秒数的最大整数对数级别（向下取整） */
+export function secsToMaxBudgetLevel(secs: number, minLevel = -4, maxLevel = 12): number {
+  if (!Number.isFinite(secs) || secs <= 0) return minLevel;
+  const lv = Math.floor(Math.log2(secs / 60));
+  return Math.max(minLevel, Math.min(maxLevel, lv));
+}
+
+/** 计算最接近给定秒数的整数对数级别（四舍五入） */
+export function secsToNearestBudgetLevel(secs: number, minLevel = -4, maxLevel = 12): number {
+  if (!Number.isFinite(secs) || secs <= 0) return 0;
+  const lv = Math.round(Math.log2(secs / 60));
+  return Math.max(minLevel, Math.min(maxLevel, lv));
+}
+
+/** 解析 `verify --time-budget` 对数时间参数（单个或逗号分隔多时长，如 "0"、"-1"、"-2,-1,0" 或 "R-1,R0"） */
+export function parseLogBudgetLevels(raw: string): number[] {
+  const tokens = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error(`非法对数时间预算：--time-budget=${raw}`);
+  }
+  const levels: number[] = [];
+  for (const tok of tokens) {
+    const cleaned = tok.replace(/^[Rr]/, "");
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num < -6 || num > 12) {
+      throw new Error(
+        `非法对数时间预算 '${tok}'：--time-budget 按以 1 分钟为零点的 2 进制对数 k 指定（60*2^k 秒，范围 -6..12，如 -3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m），支持逗号分隔如 -2,-1,0`,
+      );
+    }
+    levels.push(num);
+  }
+  return levels;
+}
+
+/** 格式化对数时间级别标签（如 "R0(1m)"、"R-1(30s)"、"R-3(7.5s)"、"R2(4m)"） */
+export function formatBudgetLevel(level: number): string {
+  const secs = budgetLevelToSecs(level);
+  const label = Number.isInteger(level) ? `R${level}` : `R${level.toFixed(1)}`;
+  const dur =
+    secs < 60
+      ? Number.isInteger(secs)
+        ? `${secs}s`
+        : `${secs.toFixed(1)}s`
+      : secs % 3600 === 0
+        ? `${secs / 3600}h`
+        : secs % 60 === 0
+          ? `${secs / 60}m`
+          : formatDurationSecs(secs);
+  return `${label}(${dur})`;
+}
+
 export function whichBinary(name: string): string | null {
   if ((name.includes(path.sep) || name.includes("/")) && fs.existsSync(name)) {
     return path.resolve(name);

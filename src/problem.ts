@@ -91,14 +91,14 @@ export function checkCandidatePolicy(
 export function renderSelfTestCommand(
   problem: ProblemConfig,
   candidatePath: string,
-  selfTestBudget: number,
+  selfTestBudgetLevel: number | string,
   seedsOverride?: string,
   initSolutionPath?: string,
 ): string {
   const seeds = seedsOverride ?? problem.verifier.selfTestSeeds;
   const cliEntry = path.join(ROOT_DIR, "src", "cli.ts");
   const initPart = initSolutionPath ? ` --init ${initSolutionPath}` : "";
-  return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget ${selfTestBudget} --seeds ${seeds} --threads 1${initPart}`;
+  return `bun ${cliEntry} verify ${problem.name} --algorithm ${candidatePath} --time-budget=${selfTestBudgetLevel} --seeds ${seeds} --threads 1${initPart}`;
 }
 
 export function resolveProblemDir(problemRef: string): string {

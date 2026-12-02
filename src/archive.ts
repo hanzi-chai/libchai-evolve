@@ -23,10 +23,12 @@ import type {
 import {
   countFileLines,
   ensureDir,
+  formatBudgetLevel,
   formatDurationSecs,
   formatMetricValue,
   nowTimestamp,
   readJsonIfExists,
+  sha256Hex,
   writeJsonAtomic,
 } from "./utils.ts";
 
@@ -343,9 +345,12 @@ export class IslandDB {
 
   /** 客观评估第 `gen` 代是否取得了统计显著的主目标推进或实质性帕累托前沿扩展。 */
   evaluateGenerationProgress(gen: number): GenerationProgressEval {
+    const genCands = this.validIndividuals(gen).filter(
+      (i) => i.generation === gen && !i.unchangedFromParent,
+    );
     const prevBest = this.globalBest(gen - 1);
-    const curBest = this.globalBest(gen);
-    const genCands = this.validIndividuals(gen).filter((i) => i.generation === gen);
+    const realValidUpToGen = this.validIndividuals(gen).filter((i) => !i.unchangedFromParent);
+    const curBest = realValidUpToGen.length > 0 ? realValidUpToGen[0] : this.globalBest(gen);
     const dir = this.problem.objective.direction;
     const eps = this.config.improvementEpsilon;
 
@@ -596,10 +601,52 @@ export class IslandDB {
       ind.warmDistance = report.warm_distance;
       metrics.warm_distance = report.warm_distance;
     }
+    if (
+      typeof report.warm_mid_base_objective === "number" &&
+      Number.isFinite(report.warm_mid_base_objective)
+    ) {
+      ind.warmMidBaseObjective = report.warm_mid_base_objective;
+    }
+    if (typeof report.warm_mid_objective === "number" && Number.isFinite(report.warm_mid_objective)) {
+      ind.warmMidObjective = report.warm_mid_objective;
+      metrics.warm_mid_objective = report.warm_mid_objective;
+    }
+    if (typeof report.warm_mid_delta === "number" && Number.isFinite(report.warm_mid_delta)) {
+      ind.warmMidDelta = report.warm_mid_delta;
+      metrics.warm_mid_delta = report.warm_mid_delta;
+    }
+    if (typeof report.warm_mid_distance === "number" && Number.isFinite(report.warm_mid_distance)) {
+      ind.warmMidDistance = report.warm_mid_distance;
+      metrics.warm_mid_distance = report.warm_mid_distance;
+    }
+    if (report.level_scores && typeof report.level_scores === "object") {
+      ind.levelScores = { ...report.level_scores };
+    }
+    if (typeof report.scaling_gain_2x === "number" && Number.isFinite(report.scaling_gain_2x)) {
+      ind.scalingGain2x = report.scaling_gain_2x;
+      metrics.scaling_gain_2x = report.scaling_gain_2x;
+    }
     if (typeof report.telemetry_warning === "string" && report.telemetry_warning.trim()) {
       ind.telemetryWarning = report.telemetry_warning.trim();
     } else {
       ind.telemetryWarning = undefined;
+    }
+
+    // 核对候选源码与主父代是否逐字节一致（防止回退零改动文件靠随机种子噪声被误判为显著进步）
+    ind.unchangedFromParent = false;
+    const primaryParent = ind.parentIds.length > 0 ? this.individuals[ind.parentIds[0]] : undefined;
+    if (
+      primaryParent &&
+      fs.existsSync(ind.codePath) &&
+      fs.existsSync(primaryParent.codePath)
+    ) {
+      try {
+        const hCur = sha256Hex(fs.readFileSync(ind.codePath, "utf-8"));
+        const hPar = sha256Hex(fs.readFileSync(primaryParent.codePath, "utf-8"));
+        if (hCur === hPar) ind.unchangedFromParent = true;
+      } catch {
+        // 忽略读取异常
+      }
     }
 
     ind.valid = true;
@@ -720,6 +767,15 @@ export class IslandDB {
       const inner = [dStr, distStr.replace(/^,/, "")].filter(Boolean).join(",");
       parts.push(`热启动=${ind.warmObjective}${inner ? `(${inner})` : ""}`);
     }
+    if (typeof ind.warmMidObjective === "number" && Number.isFinite(ind.warmMidObjective)) {
+      const md = ind.warmMidDelta;
+      const mdStr = typeof md === "number" && Number.isFinite(md) ? `${md >= 0 ? "+" : ""}${md}` : "";
+      parts.push(`次热启=${ind.warmMidObjective}${mdStr ? `(${mdStr})` : ""}`);
+    }
+    if (typeof ind.scalingGain2x === "number" && Number.isFinite(ind.scalingGain2x)) {
+      const sg = ind.scalingGain2x;
+      parts.push(`2x缩放=${sg >= 0 ? "+" : ""}${sg}`);
+    }
     for (const dm of obj.displayMetrics) {
       if (dm.metric === obj.metric) continue;
       if (ind.metrics[dm.metric] !== undefined) {
@@ -731,6 +787,9 @@ export class IslandDB {
       parts.push(`效率=${ratio.toFixed(2)}x`);
     }
     parts.push(`行数=${ind.codeLines}`);
+    if (ind.unchangedFromParent) {
+      parts.push("⚠️零改动(与父代同源码)");
+    }
     return parts.join(", ");
   }
 
@@ -807,18 +866,20 @@ export class IslandDB {
         "",
         `- 累计求解任务：**${foundryStats.totalWorkersRuns}** 次 | 累计消耗 CPU：**${formatDurationSecs(foundryStats.totalCpuSecs)}** | 墙钟：**${formatDurationSecs(foundryStats.wallElapsedSecs)}**`,
         "",
-        "| 算法 ID | 名称 | 角色 | 热启/双亲/解池 | 运行(冷/热/长轨) | 入池 | 热改父解 | 破纪录 | 独立最优 | CPU 耗时 |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 算法 ID | 名称 | 角色 | 主挡位 | 运行(冷/热) | 入池 | 热改父解 | 破纪录 | 独立最优 | 多时长实测曲线 | CPU 耗时 |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
       );
       for (const a of foundryStats.algorithms) {
-        const capFlags = [
-          a.supportsWarmStart ? "I" : "—",
-          a.supportsInitMate ? "M" : "—",
-          a.supportsInitDir ? "D" : "—",
-        ].join("/");
         const nameLabel = a.pruned ? `${a.name.slice(0, 22)}(休眠)` : a.name.slice(0, 28);
+        const lvLabel = a.currentLevel !== undefined ? formatBudgetLevel(a.currentLevel) : "-";
+        const curveStr = a.levelCurve
+          ? Object.entries(a.levelCurve)
+              .sort((x, y) => Number(x[0].slice(1)) - Number(y[0].slice(1)))
+              .map(([k, v]) => `${k}:${v.best ?? "-"}(${v.runs})`)
+              .join("→")
+          : "-";
         lines.push(
-          `| \`${a.id}\` | ${nameLabel} | \`${a.role}\` | ${capFlags} | ${a.runs} (${a.coldRuns}/${a.warmRuns}/${a.longRuns ?? 0}) | ${a.admitted} | ${a.warmImprovements ?? 0} | **${a.bestImprovements}** | ${a.bestObjective ?? "-"} | ${formatDurationSecs(a.totalCpuSecs)} |`,
+          `| \`${a.id}\` | ${nameLabel} | \`${a.role}\` | \`${lvLabel}\` | ${a.runs} (${a.coldRuns}/${a.warmRuns}) | ${a.admitted} | ${a.warmImprovements ?? 0} | **${a.bestImprovements}** | ${a.bestObjective ?? "-"} | ${curveStr} | ${formatDurationSecs(a.totalCpuSecs)} |`,
         );
       }
       lines.push("");

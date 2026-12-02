@@ -14,7 +14,7 @@ import path from "node:path";
 import type { GenerationProgressEval, IslandDB } from "./archive.ts";
 import { renderSelfTestCommand } from "./problem.ts";
 import type { Individual, IslandSpec, SynthesisSpec } from "./types.ts";
-import { formatDurationSecs } from "./utils.ts";
+import { formatBudgetLevel, formatDurationSecs, secsToNearestBudgetLevel } from "./utils.ts";
 
 /** solution 模式传给提示词的实时全局解池与多核工厂上下文 */
 export interface SolutionLiveContext {
@@ -201,8 +201,9 @@ export function buildScoutPrompt(opts: {
   inlineJsonRequired: boolean;
   stageBudgetSecs?: number;
   checkTimeCmd?: string;
+  retryHint?: string;
 }): string {
-  const { db, resultFile, stageBudgetSecs, checkTimeCmd } = opts;
+  const { db, resultFile, stageBudgetSecs, checkTimeCmd, retryHint } = opts;
   const problem = db.problem;
   const isSolutionGoal = db.config.goal === "solution";
   const contextMd = problem.contextFiles.map((f) => `- \`${f}\``).join("\n") || "-（无）";
@@ -211,11 +212,14 @@ export function buildScoutPrompt(opts: {
   const goalLine = isSolutionGoal
     ? `\n- **终极目标（\`goal=solution\`）**：总资源 **${db.config.cores} 核 × ${db.config.wallBudgetSecs ? formatDurationSecs(db.config.wallBudgetSecs) : "限定墙钟"}**，前台多岛演化求解器、后台多核工厂在精英解池上冷/热启动混跑，追求经官方验算的极致单点最优解。规划的 **${db.config.numIslands} 个岛** 应兼顾冷启动新盆地发现与 \`--init\` 深水精修/跨盆地重组。`
     : "";
+  const retrySection = retryHint
+    ? `\n## ⚠️ 上轮补齐重试\n- 缺失项：${retryHint}\n- 请直接复用已落盘的产物（若 \`${db.diagnoseToolPath}\` 已存在且可用则无需重写），优先补齐缺失文件并立刻写入最终 JSON \`${resultFile}\`。\n`
+    : "";
 
   return `阶段 0A：问题侦察与研究蓝图 — ${problem.title}
 
 你是组合优化研究员（Scout）。本阶段**只需侦察数据结构并规划研究蓝图，不需要编写完整求解器**（求解器由后续阶段构建）。${goalLine}
-${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}
+${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}${retrySection}
 ## 入口文件
 ${contextMd}
 - 数据目录（只读）：\`${problem.problemDir}\`
@@ -224,7 +228,7 @@ ${contextMd}
 ## 交付物
 1. **活体研究笔记 \`${db.insightsPath}\`**（中文）：记录定量数据结构事实（规模、值域、耦合特征、不可避免下界、评估复杂度与高效内存表示思路）。
 2. **只读诊断脚本 \`${db.diagnoseToolPath}\`**（零外部依赖 Bun TypeScript）：执行 \`bun ${db.diagnoseToolPath} <解文件路径>\` 时，向 stdout 输出 **≤ 40 行**的高密度中文结构诊断（残余误差剖析、热点变量/子结构等），确保试跑无错。
-3. **${db.config.numIslands} 个正交初始岛屿 + \`hypotheses_backlog\`**：在底层表示、邻域尺度或全局机理上真正差异化；每个岛同步兼顾算法上限、单步评估效率与代码简洁性（勿单设脱离策略的“纯性能优化岛”）。
+3. **${db.config.numIslands} 个正交初始岛屿 + \`hypotheses_backlog\`**：在底层表示、邻域尺度与**逃逸机理**上真正正交——须同时覆盖「随机概率上坡/退火类」「确定性禁忌或大邻域破坏重建类」「多解重组或结构分解类」等不同族，切忌全部岛屿都落入同一种确定性下降范式；每个岛同步兼顾算法上限、单步评估效率与代码简洁性（勿单设脱离策略的“纯性能优化岛”）。
 
 ## 硬边界
 - 严禁修改问题目录（${immutableMd}）；仅在 \`${db.runDir}\` 内读写；文档与注释优先中文。
@@ -248,20 +252,20 @@ export function buildBootstrapPrompt(opts: {
   const isSolutionGoal = db.config.goal === "solution";
   const contextMd = problem.contextFiles.map((f) => `- \`${f}\``).join("\n");
   const extraRulesMd = problem.extraRules.map((r) => `- ${r}`).join("\n");
-  const quickBudget = Math.min(5, db.config.agentSelfTestBudget);
+  const quickLevel = -3; // R-3 = 7.5s
   const firstSeed = problem.verifier.selfTestSeeds.split(",")[0];
-  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickBudget, firstSeed);
+  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickLevel, firstSeed);
 
   const warmReq = isSolutionGoal
     ? `\n- **热启动协议（必填）**：支持可选 \`--init <解文件>\` 加载初始解精修（输出不差于初始解）；可选支持 \`--init-mate <文件>\` / \`--init-dir <目录>\`。本基线通过后将立即启动后台 ${db.config.cores} 核解池工厂。`
     : "";
   const retrySection = retryHint
-    ? `\n## ⚠️ 上轮失败重试\n- 失败原因：${retryHint}\n- 请优先确保 \`${candidatePath}\` 完整落盘并通过验证命令。\n`
+    ? `\n## ⚠️ 上轮失败重试（请直接最小修复，勿整份重写）\n- 失败原因：${retryHint}\n- 若 \`${candidatePath}\` 已存在，请直接定位并修补该缺陷，跑通自测后立刻提交 JSON。\n`
     : "";
 
   return `阶段 0B：零基线冷启动求解器 — ${problem.title}
 
-基于问题定义和 Scout 洞察，从零构建一个**干净紧凑（建议 250~700 行）、零编译警告、100% 通过官方验证**的初始基线求解器。
+基于问题定义和 Scout 洞察，**快速**构建一个**干净紧凑（建议 250~550 行）、零编译警告、100% 通过官方验证**的初始基线求解器（本阶段只需一次稳妥过关以尽快进入多岛演化，勿在此过度雕花耗尽配额）。
 ${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}${retrySection}
 ## 必读文件
 ${contextMd}
@@ -271,7 +275,7 @@ ${contextMd}
 - **唯一可写目标**：\`${candidatePath}\`（严禁改动 \`${problem.problemDir}\`）。
 - **诚实遥测（\`--meta\`）**：\`moves_evaluated\` 严格计数候选解/邻域步评估次数（勿累加内层约束循环），同步上报 \`iterations\` 与 \`trajectory\`。${warmReq}
 ${extraRulesMd}
-- **验证命令**（提交前务必跑通确认零警告、合法输出）：
+- **验证命令**（\`verify --time-budget\` 按以 1 分钟为零点的 2 进制对数 \`k\` 指定，\`60*2^k\` 秒：\`-3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m\`，支持逗号分隔多时长如 \`-3,-2,-1\`）：
 \`\`\`bash
 ${selfTestCmd}
 \`\`\`
@@ -324,8 +328,10 @@ export function buildIslandPrompt(opts: {
 
   const solutionSection =
     isSolutionGoal && solutionContext
-      ? `\n## 全局解池态势（\`goal=solution\` | ${solutionContext.cores ?? cfg.cores} 核 | 剩余 \`${solutionContext.remainingWallSecs !== undefined ? formatDurationSecs(solutionContext.remainingWallSecs) : "-"}\`）
+      ? `\n## 全局解池与多核工厂实战反馈（\`goal=solution\` | ${solutionContext.cores ?? cfg.cores} 核 | 剩余 \`${solutionContext.remainingWallSecs !== undefined ? formatDurationSecs(solutionContext.remainingWallSecs) : "-"}\`）
 ${solutionContext.poolSummary}${
+  solutionContext.foundryStats ? `\n### 多核工厂实测曲线与冷热诊断（含父代实战表现）\n${solutionContext.foundryStats}` : ""
+}${
   solutionContext.bestSolutionDiag
     ? `\n- **当前历史最优解解剖**：\n\`\`\`text\n${solutionContext.bestSolutionDiag.slice(0, 1500)}\n\`\`\``
     : ""
@@ -388,15 +394,19 @@ ${parent.diagnosticsSummary}
     modeDirective = `**第 ${generation} 代交叉深化**：保持本岛主体简洁，按需吸收跨岛参考的互补机制。`;
   }
 
-  const quickBudget = Math.min(5, cfg.agentSelfTestBudget);
+  const evalLevel = cfg.evalBudgetLevel ?? secsToNearestBudgetLevel(cfg.evalFullBudget);
+  const evalLevelLabel = formatBudgetLevel(evalLevel);
+  const quickLevel = -3; // R-3 = 7.5s
+  const multiScaleLevels = `${Math.max(-3, evalLevel - 2)},${Math.max(-2, evalLevel - 1)},${evalLevel}`;
   const firstSeed = problem.verifier.selfTestSeeds.split(",")[0];
-  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickBudget, firstSeed);
+  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickLevel, firstSeed);
+  const multiScaleCmd = renderSelfTestCommand(problem, candidatePath, multiScaleLevels, firstSeed);
   const warmSelfTestCmd =
     isSolutionGoal && solutionContext?.bestSolutionPath
       ? renderSelfTestCommand(
           problem,
           candidatePath,
-          quickBudget,
+          quickLevel,
           firstSeed,
           solutionContext.bestSolutionPath,
         )
@@ -427,13 +437,14 @@ ${alertsMd}${parentSection}${migrantSection}
 ## 硬边界
 - **唯一可写文件**：\`${candidatePath}\`（严禁触碰 ${immutableMd} 及其他岛目录）。
 - **行数上限**：建议 ≤ ${cfg.codeLineSoftLimit} 行，**硬上限 ${cfg.codeLineHardLimit} 行（超出直接拒收）**。
-- **平滑缩放**：所有调度须随 \`--time-budget\` 自适应（官方快评 ${cfg.evalFullBudget}s${isSolutionGoal ? "，后台工厂含 60s~900s 长短轨" : ""}）。
+- **平滑缩放**：求解器自身 \`--time-budget\` 接收秒数，所有调度须随预算自适应；探索与多核工厂共用 \`R0=1m\` 对数阶梯（官方主评 ${evalLevelLabel} 并行对照 ${formatBudgetLevel(evalLevel - 1)}${isSolutionGoal ? "，后台工厂按各算法实测动态 ×2 / ÷2 自动爬升至更高挡位" : ""}）。
 - **诚实遥测**：\`--meta\` 的 \`moves_evaluated\` 严格计候选解/邻域步评估次数（勿计内层元素循环），同步上报 \`iterations\`。
 ${isSolutionGoal ? "- **热启动协议**：必须支持 `--init <file>`（不差于初解），推荐支持 `--init-mate <file>`（异盆地配偶解）与 `--init-dir <dir>`（活跃精英池目录）。" : ""}
 ${extraRulesMd}
 
-## 快速自测（测试轮次由你自主掌控，避免在反复自测上超时）
-- 冷启动验通：\`${selfTestCmd}\`${warmSelfTestCmd ? `\n- 热启动验通：\`${warmSelfTestCmd}\`` : ""}${diagnoseHint}
+## 快速自测（\`verify --time-budget\` 采用 \`R0=1m\` 对数 \`k\`：\`60*2^k\` 秒，支持逗号分隔多时长直测缩放行为）
+- 快速冒烟（\`R-3=7.5s\`）：\`${selfTestCmd}\`
+- 多时长缩放对照（按需使用，并行实测不同总时长终值）：\`${multiScaleCmd}\`${warmSelfTestCmd ? `\n- 热启动验通（\`R-3=7.5s\`）：\`${warmSelfTestCmd}\`` : ""}${diagnoseHint}
 
 ${formatFinishInstruction(resultFile, AGENT_OUTPUT_SCHEMA, opts.inlineJsonRequired)}
 `;
@@ -481,7 +492,8 @@ export function buildMetaDirectorPrompt(opts: {
       const iterPart = ips > 0 ? ` | iters/s=${Math.round(ips).toLocaleString("en-US")} (m/i=${mpi}x)` : "";
       const diagPath = path.join(path.dirname(ind.codePath), "custom_diagnose.txt");
       const warn = ind.telemetryWarning ? ` | ⚠️遥测:${ind.telemetryWarning}` : "";
-      return `- **\`${ind.id}\`**（岛 ${ind.islandIdx} \`${ind.islandSlug}\` | ${ind.valid ? `${ind.codeLines}行` : "FAIL"} | 吞吐=${mps > 0 ? `${Math.round(mps).toLocaleString("en-US")}/s` : "-"}${iterPart}${warn}）
+      const sameSrcWarn = ind.unchangedFromParent ? " | ⚠️与父代源码逐字节一致(零改动)" : "";
+      return `- **\`${ind.id}\`**（岛 ${ind.islandIdx} \`${ind.islandSlug}\` | ${ind.valid ? `${ind.codeLines}行` : "FAIL"} | 吞吐=${mps > 0 ? `${Math.round(mps).toLocaleString("en-US")}/s` : "-"}${iterPart}${warn}${sameSrcWarn}）
   指标：${db.formatBriefMetrics(ind)}${seedsTxt ? ` [${seedsTxt}]` : ""} | 源码：\`${ind.codePath}\`${fs.existsSync(diagPath) ? ` | 诊断：\`${diagPath}\`` : ""}${ind.algorithmName || ind.hypothesis ? `\n  说明：${ind.algorithmName || "-"} — ${(ind.hypothesis || ind.error).slice(0, 140)}` : ind.error ? `\n  错误：${ind.error.slice(0, 140)}` : ""}`;
     })
     .join("\n");
@@ -590,15 +602,19 @@ export function buildSynthesisPrompt(opts: {
     .join("\n");
 
   const gbest = db.globalBest();
-  const quickBudget = Math.min(5, cfg.agentSelfTestBudget);
+  const evalLevel = cfg.evalBudgetLevel ?? secsToNearestBudgetLevel(cfg.evalFullBudget);
+  const evalLevelLabel = formatBudgetLevel(evalLevel);
+  const quickLevel = -3; // R-3 = 7.5s
+  const multiScaleLevels = `${Math.max(-3, evalLevel - 2)},${Math.max(-2, evalLevel - 1)},${evalLevel}`;
   const firstSeed = problem.verifier.selfTestSeeds.split(",")[0];
-  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickBudget, firstSeed);
+  const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickLevel, firstSeed);
+  const multiScaleCmd = renderSelfTestCommand(problem, candidatePath, multiScaleLevels, firstSeed);
   const warmSelfTestCmd =
     isSolutionGoal && solutionContext?.bestSolutionPath
       ? renderSelfTestCommand(
           problem,
           candidatePath,
-          quickBudget,
+          quickLevel,
           firstSeed,
           solutionContext.bestSolutionPath,
         )
@@ -623,8 +639,9 @@ ${donorsMd}
 - 所有调度须随 \`--time-budget\` 平滑缩放；\`--meta\` 的 \`moves_evaluated\` 严格计候选解/邻域步评估次数并同步上报 \`iterations\`。
 ${extraRulesMd}
 
-## 快速自测
-- 冷启动：\`${selfTestCmd}\`${warmSelfTestCmd ? `\n- 热启动：\`${warmSelfTestCmd}\`` : ""}
+## 快速自测（\`verify --time-budget\` 按 \`R0=1m\` 对数 \`k\` 指定，官方主评 ${evalLevelLabel}）
+- 快速冒烟（\`R-3=7.5s\`）：\`${selfTestCmd}\`
+- 多时长缩放对照：\`${multiScaleCmd}\`${warmSelfTestCmd ? `\n- 热启动验通（\`R-3=7.5s\`）：\`${warmSelfTestCmd}\`` : ""}
 
 ${formatFinishInstruction(resultFile, AGENT_OUTPUT_SCHEMA, opts.inlineJsonRequired)}
 `;

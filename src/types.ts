@@ -193,10 +193,24 @@ export interface EvalReport {
   warm_delta?: number;
   /** 可选热启动产出解与起点解之间的归一化结构位移（0=原地未动，>0 表示发生了结构重排/等值漂移） */
   warm_distance?: number;
+  /** 可选次精英层热启动起点目标值（当全局最优已深度饱和时提供有梯度的深水精修判别信号） */
+  warm_mid_base_objective?: number;
+  /** 可选次精英层热启动结果目标值 */
+  warm_mid_objective?: number;
+  /** 可选次精英层热启动相对起点增量 */
+  warm_mid_delta?: number;
+  /** 可选次精英层热启动结构位移 */
+  warm_mid_distance?: number;
   /** 可选是否通过热启动兼容性检验 */
   warm_supported?: boolean;
   /** 可选遥测口径异常告警（如 moves/iter 比值异常） */
   telemetry_warning?: string;
+  /** 主评估使用的对数时间级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  budget_level?: number;
+  /** 多时长阶梯同种子实测得分映射（键如 "R-1"、"R0"） */
+  level_scores?: Record<string, number>;
+  /** 相邻 2 倍时长阶梯的配对缩放收益（正值代表预算翻倍带来净提升） */
+  scaling_gain_2x?: number;
   /** 可选本次验证所有有效种子产出的解文件清单（供解池吸收，避免算力浪费） */
   collected_artifacts?: Array<{
     seed: number;
@@ -268,6 +282,23 @@ export interface FoundryAlgorithmStat {
   warmImprovements?: number;
   /** 是否已因长期零入池/零热启改进而被降权休眠 */
   pruned?: boolean;
+  /** 当前动态主力时长级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  currentLevel?: number;
+  /** 各对数时间级别的实测表现档案（按冷启动与热启动分桶记录，键如 "R-1"、"R0"、"R1"） */
+  levelCurve?: Record<
+    string,
+    {
+      runs: number;
+      best: number | null;
+      mean: number | null;
+      coldRuns?: number;
+      coldBest?: number | null;
+      coldMean?: number | null;
+      warmRuns?: number;
+      warmBest?: number | null;
+      warmImps?: number;
+    }
+  >;
   admitted: number;
   bestImprovements: number;
   bestObjective: number | null;
@@ -307,6 +338,17 @@ export interface Individual {
   warmDelta?: number | null;
   /** 热启动产出解相对起点解的结构位移（0=原地冻结，>0=发生实际重排/等值漂移） */
   warmDistance?: number | null;
+  /** 可选次精英层热启动评测指标（用于后期最优解饱和时区分真实深水精修能力） */
+  warmMidBaseObjective?: number | null;
+  warmMidObjective?: number | null;
+  warmMidDelta?: number | null;
+  warmMidDistance?: number | null;
+  /** 若与主父代源码 SHA-256 逐字节一致则标记为 true，防止零改动个体靠种子噪声误判进步 */
+  unchangedFromParent?: boolean;
+  /** 官方多时长阶梯同种子实测得分映射（键如 "R-1"、"R0"） */
+  levelScores?: Record<string, number>;
+  /** 相邻 2 倍时长阶梯的配对缩放收益（正值代表预算翻倍带来净提升） */
+  scalingGain2x?: number | null;
   /** 遥测口径异常告警（如 moves/iter 异常） */
   telemetryWarning?: string;
   metrics: Record<string, number>;
@@ -386,6 +428,8 @@ export interface RunSettings {
   synthesisAgent: string;
   agentsSummary: string;
   agentSelfTestBudget: number;
+  /** 官方主评测对数时间级别（以 1 分钟为零点 R0，默认 0=1m；长周期可自动升至 1=2m / 2=4m） */
+  evalBudgetLevel?: number;
   evalFullBudget: number;
   evalSeeds: string;
   maxEvalConcurrency: number;
@@ -473,11 +517,9 @@ export interface StageSchedule {
   islandTimeoutSecs: number;
   metaTimeoutSecs: number;
   synthesisTimeoutSecs: number;
+  /** 官方主评测对数时间级别（以 1 分钟为零点 R0，默认 0=1m，长周期可适当增长） */
+  evalBudgetLevel: number;
   evalFullBudgetSecs: number;
-  foundryBgWorkSecs: number;
-  foundryBgLongWorkSecs: number;
-  foundrySprintWorkSecs: number;
-  foundrySprintLongWorkSecs: number;
   maxGenerations: number;
 }
 

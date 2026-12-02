@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { IslandDB } from "./archive.ts";
-import { checkCandidatePolicy, isObjectiveBetter } from "./problem.ts";
+import { checkCandidatePolicy, isObjectiveBetter, orientMetric } from "./problem.ts";
 import { compileRustSolver, runRustSolverSeed, type SolverMeta } from "./rust-runner.ts";
 import { computeSolutionFileDistance, type SolutionPool } from "./solution-pool.ts";
 import type {
@@ -20,11 +20,14 @@ import type {
   SolutionScoreResult,
 } from "./types.ts";
 import {
+  budgetLevelToSecs,
   ensureDir,
+  formatBudgetLevel,
   formatMetricValue,
   RESULTS_DIR,
   runSubprocess,
   Semaphore,
+  secsToNearestBudgetLevel,
   writeJsonAtomic,
 } from "./utils.ts";
 
@@ -73,12 +76,12 @@ export function summarizeTelemetry(meta?: SolverMeta): TelemetryDiagnostic | und
   const movesPerIter = iterations > 0 ? roundTo(moves / iterations, 2) : 0;
 
   let telemetryWarning: string | undefined;
-  if (movesPerSec > 20_000_000 && itersPerSec > 0 && movesPerIter >= 20) {
-    telemetryWarning = `口径疑似虚高（moves/iter=${movesPerIter}x）：可能将内部元素循环计入了 moves_evaluated，真实外层仅 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s`;
+  if (movesPerSec > 30_000_000 && itersPerSec > 0 && movesPerIter > 500) {
+    telemetryWarning = `口径疑似虚高（moves/iter=${movesPerIter}x）：可能将整表/内层元素循环计入了 moves_evaluated，真实外层仅 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s`;
+  } else if (movesPerSec > 200_000_000) {
+    telemetryWarning = `吞吐超出常规单核物理量级（${Math.round(movesPerSec).toLocaleString("en-US")}/s），请核查 moves_evaluated 是否计入了内层元素循环`;
   } else if (movesPerSec > 0 && itersPerSec > 0 && movesPerIter < 0.5) {
     telemetryWarning = `口径疑似偏窄（moves/iter=${movesPerIter}x）：moves_evaluated 可能仅计了外层轮次（外层 ${Math.round(itersPerSec).toLocaleString("en-US")} iters/s）`;
-  } else if (movesPerSec > 80_000_000 && iterations <= 0) {
-    telemetryWarning = `吞吐极高（${Math.round(movesPerSec).toLocaleString("en-US")}/s）且未上报 iterations，请核查 moves_evaluated 口径`;
   }
 
   return {
@@ -173,9 +176,13 @@ export function formatVerificationSummary(problem: ProblemConfig, report: EvalRe
   const worstVal = formatMetricValue(metrics.worst_objective, ".3f").replace(/\.000$/, "");
   const spreadVal = formatMetricValue(metrics.seed_spread, ".3f").replace(/\.000$/, "");
 
+  const budgetLabel =
+    typeof report.budget_level === "number" && Number.isFinite(report.budget_level)
+      ? formatBudgetLevel(report.budget_level)
+      : `${report.time_budget_secs}s`;
   const lines = [
     `=== ${problem.title} 官方客观验证摘要 ===`,
-    `预算: ${report.time_budget_secs}s | 线程: ${report.threads} | 编译: ${report.compile_secs}s | 分种子: [${seedList}]`,
+    `预算: ${budgetLabel} | 线程: ${report.threads} | 编译: ${report.compile_secs}s | 分种子: [${seedList}]`,
     `${primaryLabel}: 均值=${meanVal} | 最优=${bestVal} | 最差=${worstVal} | 极差=${spreadVal}`,
   ];
 
@@ -262,16 +269,49 @@ export function formatVerificationSummary(problem: ProblemConfig, report: EvalRe
     lines.push("热启动验证: 未兼容 --init 热启动协议");
   }
 
+  if (typeof report.warm_mid_objective === "number" && Number.isFinite(report.warm_mid_objective)) {
+    const mBase = report.warm_mid_base_objective;
+    const mDelta = report.warm_mid_delta;
+    const mDeltaStr =
+      typeof mDelta === "number" && Number.isFinite(mDelta)
+        ? `相对起点 Δ=${mDelta >= 0 ? "+" : ""}${mDelta}`
+        : "";
+    const mDist = report.warm_mid_distance;
+    const mDistStr =
+      typeof mDist === "number" && Number.isFinite(mDist) ? `，结构位移=${(mDist * 100).toFixed(1)}%` : "";
+    lines.push(
+      `次精英热启动验证${typeof mBase === "number" ? `（起点=${mBase}）` : ""}: 目标=${report.warm_mid_objective}${mDeltaStr || mDistStr ? `（${mDeltaStr}${mDistStr}）` : ""}`,
+    );
+  }
+
+  if (report.level_scores && Object.keys(report.level_scores).length >= 2) {
+    const entries = Object.entries(report.level_scores)
+      .map(([k, v]) => ({ key: k, lv: Number(k.replace(/^R/, "")), val: v }))
+      .sort((a, b) => a.lv - b.lv);
+    const chain = entries
+      .map((e) => `${Number.isFinite(e.lv) ? formatBudgetLevel(e.lv) : e.key}=${e.val}`)
+      .join(" → ");
+    const gain = report.scaling_gain_2x;
+    const gainStr =
+      typeof gain === "number" && Number.isFinite(gain)
+        ? `（顶层 2x 缩放增益=${gain >= 0 ? "+" : ""}${gain}）`
+        : "";
+    lines.push(`多时长实测缩放: ${chain}${gainStr}`);
+  }
+
   return lines.join("\n");
 }
 
 /**
- * 框架级统一验证入口：编译候选算法、按多种子运行（支持可选并行、热启动与同步附加热启动评测）、调用问题纯评分器独立验算并汇总报告。
+ * 框架级统一验证入口：以对数级别指定时间预算（R0=1m, 60*2^k 秒），支持单/多时长并行实测、热启动与官方独立验算。
  */
 export async function verifyCandidate(opts: {
   problem: ProblemConfig;
   candidatePath: string;
-  timeBudget: number;
+  /** 主评估对数时间级别（以 1 分钟为零点 R0，60*2^k 秒；如 -1=30s, 0=1m, 1=2m） */
+  timeBudgetLevel: number;
+  /** 可选附加对数时间级别列表（如 [-1] 与 R0 配对实测 2x 缩放行为，或 [-3,-2] 用于多时长自测） */
+  extraBudgetLevels?: number[];
   seeds: number[];
   threads?: number;
   seedConcurrency?: number;
@@ -279,9 +319,13 @@ export async function verifyCandidate(opts: {
   /** solution 模式可选：在冷启动多种子之外，并行加跑一个以当前全局最优解为起点的热启动种子以实测破壁能力 */
   warmEvalInitPath?: string | null;
   warmEvalBaseObjective?: number | null;
+  /** solution 模式可选：再并行加跑一个次精英层热启动种子，在全局最优饱和时提供有梯度的深水精修信号 */
+  warmEvalMidInitPath?: string | null;
+  warmEvalMidBaseObjective?: number | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   warmEvalSeed?: number;
+  warmEvalMidSeed?: number;
   saveArtifactTo?: string | null;
   collectAllArtifactsDir?: string | null;
   checkPolicy?: boolean;
@@ -289,7 +333,11 @@ export async function verifyCandidate(opts: {
   frameworkHardLineLimit?: number;
   signal?: AbortSignal;
 }): Promise<EvalReport> {
-  const { problem, candidatePath, timeBudget, saveArtifactTo, collectAllArtifactsDir } = opts;
+  const { problem, candidatePath, timeBudgetLevel, saveArtifactTo, collectAllArtifactsDir } = opts;
+  const timeBudget = budgetLevelToSecs(timeBudgetLevel);
+  const extraLevels = Array.from(
+    new Set((opts.extraBudgetLevels ?? []).filter((lv) => Number.isFinite(lv) && lv !== timeBudgetLevel)),
+  ).sort((a, b) => a - b);
   const threads = opts.threads ?? 1;
   const seeds = opts.seeds.length > 0 ? opts.seeds : [101];
   const resolvedCandidate = path.resolve(candidatePath);
@@ -298,7 +346,12 @@ export async function verifyCandidate(opts: {
     !resolvedInit && opts.warmEvalInitPath && fs.existsSync(opts.warmEvalInitPath)
       ? path.resolve(opts.warmEvalInitPath)
       : undefined;
-  const totalTasks = seeds.length + (resolvedWarmEvalInit ? 1 : 0);
+  const resolvedWarmEvalMidInit =
+    !resolvedInit && opts.warmEvalMidInitPath && fs.existsSync(opts.warmEvalMidInitPath)
+      ? path.resolve(opts.warmEvalMidInitPath)
+      : undefined;
+  const totalTasks =
+    seeds.length + extraLevels.length + (resolvedWarmEvalInit ? 1 : 0) + (resolvedWarmEvalMidInit ? 1 : 0);
   const seedConcurrency = Math.max(1, Math.min(totalTasks, opts.seedConcurrency ?? 1));
 
   if (opts.checkPolicy !== false) {
@@ -395,15 +448,22 @@ export async function verifyCandidate(opts: {
       warmInit?: string,
       matePath?: string,
       poolDir?: string,
+      budgetSecsOverride?: number,
+      fileTag?: string,
     ): Promise<SeedOutcome> => {
+      const effectiveBudget = budgetSecsOverride ?? timeBudget;
       const run = await runRustSolverSeed({
         binPath,
         dataDir: solver.dataDir,
-        timeBudget,
+        timeBudget: effectiveBudget,
         seed,
         threads,
         workDir,
-        outputFilename: warmInit ? `solution_warm_seed_${seed}.txt` : `solution_seed_${seed}.txt`,
+        outputFilename: fileTag
+          ? `solution_${fileTag}_seed_${seed}.txt`
+          : warmInit
+            ? `solution_warm_seed_${seed}.txt`
+            : `solution_seed_${seed}.txt`,
         initSolutionPath: warmInit,
         initMatePath: matePath,
         initDirPath: poolDir,
@@ -479,13 +539,47 @@ export async function verifyCandidate(opts: {
         ? path.resolve(opts.warmEvalPoolDir)
         : undefined;
     const warmEvalSeed = opts.warmEvalSeed ?? 303;
+    const warmEvalMidSeed = opts.warmEvalMidSeed ?? 404;
 
     const coldPromises = seeds.map((seed) => seedSem.withPermit(() => runOneSeed(seed, resolvedInit)));
+    const extraLevelPromises = extraLevels.map((lv) =>
+      seedSem.withPermit(async () => {
+        const out = await runOneSeed(
+          seeds[0],
+          resolvedInit,
+          undefined,
+          undefined,
+          budgetLevelToSecs(lv),
+          `L${String(lv).replace("-", "m").replace(".", "_")}`,
+        );
+        return { level: lv, outcome: out };
+      }),
+    );
     const warmPromise: Promise<SeedOutcome | null> = resolvedWarmEvalInit
       ? seedSem.withPermit(() => runOneSeed(warmEvalSeed, resolvedWarmEvalInit, warmMateArg, warmPoolDirArg))
       : Promise.resolve(null);
+    // 次精英热启验证严禁传入含更优解的 --init-dir / --init-mate，并采用低一挡位（R_eval-1=30s）与对照冷启凑满 1 核 60s，杜绝 16 核排队翻倍耗时
+    const warmMidBudgetSecs =
+      extraLevels.length > 0 ? budgetLevelToSecs(Math.max(timeBudgetLevel - 1, -3)) : timeBudget;
+    const warmMidPromise: Promise<SeedOutcome | null> = resolvedWarmEvalMidInit
+      ? seedSem.withPermit(() =>
+          runOneSeed(
+            warmEvalMidSeed,
+            resolvedWarmEvalMidInit,
+            undefined,
+            undefined,
+            warmMidBudgetSecs,
+            "warm_mid",
+          ),
+        )
+      : Promise.resolve(null);
 
-    const [outcomes, warmOutcome] = await Promise.all([Promise.all(coldPromises), warmPromise]);
+    const [outcomes, extraLevelResults, warmOutcome, warmMidOutcome] = await Promise.all([
+      Promise.all(coldPromises),
+      Promise.all(extraLevelPromises),
+      warmPromise,
+      warmMidPromise,
+    ]);
 
     const firstFail = outcomes.find((o): o is Extract<SeedOutcome, { ok: false }> => !o.ok);
     if (firstFail) {
@@ -548,6 +642,61 @@ export async function verifyCandidate(opts: {
           metrics: wr.metrics,
         });
       }
+      if (warmMidOutcome?.ok && fs.existsSync(warmMidOutcome.record._artifact_path)) {
+        const wmr = warmMidOutcome.record;
+        const dest = path.join(collectAllArtifactsDir, `seed_${wmr.seed}_warm_mid_eval.txt`);
+        fs.copyFileSync(wmr._artifact_path, dest);
+        collectedArtifacts.push({
+          seed: wmr.seed,
+          objective: wmr.primary_metric,
+          path: dest,
+          warmStart: true,
+          metrics: wmr.metrics,
+        });
+      }
+      for (const el of extraLevelResults) {
+        if (el.outcome.ok && fs.existsSync(el.outcome.record._artifact_path)) {
+          const er = el.outcome.record;
+          const tag = `L${String(el.level).replace("-", "m").replace(".", "_")}`;
+          const dest = path.join(collectAllArtifactsDir, `seed_${er.seed}_${tag}.txt`);
+          fs.copyFileSync(er._artifact_path, dest);
+          collectedArtifacts.push({
+            seed: er.seed,
+            objective: er.primary_metric,
+            path: dest,
+            warmStart: Boolean(resolvedInit),
+            metrics: er.metrics,
+          });
+        }
+      }
+    }
+
+    // 汇总多时长对数级别配对得分（统一采用 seeds[0] 同种子对照）与顶层 2x 缩放增益
+    const levelScores: Record<string, number> = {};
+    const primarySeedRun = runs.find((r) => r.seed === seeds[0]) ?? runs[0];
+    const levelKey = (lv: number) => `R${Number.isInteger(lv) ? lv : lv.toFixed(1)}`;
+    const validLevelPoints: Array<{ lv: number; val: number }> = [];
+    for (const el of extraLevelResults) {
+      if (el.outcome.ok) {
+        levelScores[levelKey(el.level)] = el.outcome.record.primary_metric;
+        validLevelPoints.push({ lv: el.level, val: el.outcome.record.primary_metric });
+      }
+    }
+    if (validLevelPoints.length > 0 && primarySeedRun) {
+      levelScores[levelKey(timeBudgetLevel)] = primarySeedRun.primary_metric;
+      validLevelPoints.push({ lv: timeBudgetLevel, val: primarySeedRun.primary_metric });
+      validLevelPoints.sort((a, b) => a.lv - b.lv);
+    }
+    let scalingGain2x: number | undefined;
+    if (validLevelPoints.length >= 2) {
+      const prevPt = validLevelPoints[validLevelPoints.length - 2];
+      const topPt = validLevelPoints[validLevelPoints.length - 1];
+      const lvDiff = topPt.lv - prevPt.lv;
+      if (lvDiff > 0) {
+        // 统一折算为每 2 倍时长（+1 级）的定向净增益：正值代表翻倍预算带来改进
+        const rawGain = orientMetric(dir, prevPt.val) - orientMetric(dir, topPt.val);
+        scalingGain2x = roundTo(rawGain / lvDiff, 3);
+      }
     }
 
     let warmSupported: boolean | undefined;
@@ -555,6 +704,10 @@ export async function verifyCandidate(opts: {
     let warmBaseObjective: number | undefined;
     let warmDelta: number | undefined;
     let warmDistance: number | undefined;
+    let warmMidBaseObjective: number | undefined;
+    let warmMidObjective: number | undefined;
+    let warmMidDelta: number | undefined;
+    let warmMidDistance: number | undefined;
     if (resolvedWarmEvalInit) {
       if (warmOutcome?.ok) {
         warmSupported = true;
@@ -571,6 +724,18 @@ export async function verifyCandidate(opts: {
     } else if (resolvedInit) {
       const d = computeSolutionFileDistance(resolvedInit, bestRun._artifact_path);
       if (d !== null) warmDistance = d;
+    }
+    if (resolvedWarmEvalMidInit && warmMidOutcome?.ok) {
+      warmMidObjective = warmMidOutcome.record.primary_metric;
+      if (
+        typeof opts.warmEvalMidBaseObjective === "number" &&
+        Number.isFinite(opts.warmEvalMidBaseObjective)
+      ) {
+        warmMidBaseObjective = opts.warmEvalMidBaseObjective;
+        warmMidDelta = roundTo(warmMidObjective - warmMidBaseObjective, 3);
+      }
+      const dm = computeSolutionFileDistance(resolvedWarmEvalMidInit, warmMidOutcome.record._artifact_path);
+      if (dm !== null) warmMidDistance = dm;
     }
 
     const cleanRuns: Array<Record<string, unknown>> = runs.map(({ _artifact_path: _omit, ...rest }) => ({
@@ -605,6 +770,10 @@ export async function verifyCandidate(opts: {
       ...(warmStartObjective !== undefined ? { warm_objective: warmStartObjective } : {}),
       ...(warmDelta !== undefined ? { warm_delta: warmDelta } : {}),
       ...(warmDistance !== undefined ? { warm_distance: warmDistance } : {}),
+      ...(warmMidObjective !== undefined ? { warm_mid_objective: warmMidObjective } : {}),
+      ...(warmMidDelta !== undefined ? { warm_mid_delta: warmMidDelta } : {}),
+      ...(warmMidDistance !== undefined ? { warm_mid_distance: warmMidDistance } : {}),
+      ...(scalingGain2x !== undefined ? { scaling_gain_2x: scalingGain2x } : {}),
     };
 
     // 按 problem.json 声明的主目标指标名写入对应聚合指标（若为 mean_<stem>，同步生成 best_<stem> / worst_<stem>）
@@ -626,7 +795,10 @@ export async function verifyCandidate(opts: {
       valid: true,
       problem: problem.name,
       candidate: resolvedCandidate,
+      budget_level: timeBudgetLevel,
       time_budget_secs: timeBudget,
+      level_scores: Object.keys(levelScores).length >= 2 ? levelScores : undefined,
+      scaling_gain_2x: scalingGain2x,
       threads,
       seeds,
       seed_scores: seedScores,
@@ -634,6 +806,10 @@ export async function verifyCandidate(opts: {
       warm_start_objective: warmStartObjective,
       warm_delta: warmDelta,
       warm_distance: warmDistance,
+      warm_mid_base_objective: warmMidBaseObjective,
+      warm_mid_objective: warmMidObjective,
+      warm_mid_delta: warmMidDelta,
+      warm_mid_distance: warmMidDistance,
       warm_supported: warmSupported,
       telemetry_warning: telemetryWarning,
       collected_artifacts: collectedArtifacts.length > 0 ? collectedArtifacts : undefined,
@@ -668,7 +844,10 @@ function parseSeedList(seeds: string): number[] {
 export async function runOfficialVerifier(opts: {
   problem: ProblemConfig;
   candidatePath: string;
-  budget: number;
+  /** 主评估对数时间级别（以 1 分钟为零点 R0，60*2^k 秒） */
+  budgetLevel: number;
+  /** 可选附加对数时间级别列表（如 [budgetLevel - 1] 并行实测 2x 缩放行为） */
+  extraBudgetLevels?: number[];
   seeds: string;
   jsonOut: string;
   artifactOut: string | null;
@@ -676,6 +855,8 @@ export async function runOfficialVerifier(opts: {
   initSolutionPath?: string | null;
   warmEvalInitPath?: string | null;
   warmEvalBaseObjective?: number | null;
+  warmEvalMidInitPath?: string | null;
+  warmEvalMidBaseObjective?: number | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   seedConcurrency?: number;
@@ -698,13 +879,16 @@ export async function runOfficialVerifier(opts: {
     verifyCandidate({
       problem: opts.problem,
       candidatePath: opts.candidatePath,
-      timeBudget: opts.budget,
+      timeBudgetLevel: opts.budgetLevel,
+      extraBudgetLevels: opts.extraBudgetLevels,
       seeds: parseSeedList(opts.seeds),
       threads: 1,
       seedConcurrency: opts.seedConcurrency,
       initSolutionPath: opts.initSolutionPath,
       warmEvalInitPath: opts.warmEvalInitPath,
       warmEvalBaseObjective: opts.warmEvalBaseObjective,
+      warmEvalMidInitPath: opts.warmEvalMidInitPath,
+      warmEvalMidBaseObjective: opts.warmEvalMidBaseObjective,
       warmEvalMatePath: opts.warmEvalMatePath,
       warmEvalPoolDir: opts.warmEvalPoolDir,
       saveArtifactTo: opts.artifactOut,
@@ -748,8 +932,11 @@ export async function evaluateBatch(opts: {
   const problemResultsDir = path.join(RESULTS_DIR, problem.name);
   const elapsedSecs = () => (startedAtMs ? Math.max(0, (Date.now() - startedAtMs) / 1000) : 0);
 
+  const evalLevel = cfg.evalBudgetLevel ?? secsToNearestBudgetLevel(cfg.evalFullBudget);
+  const extraLevels = evalLevel > -3 ? [evalLevel - 1] : [];
+
   log(
-    `官方正式验证（budget=${cfg.evalFullBudget}s, seeds=${cfg.evalSeeds}, 并发=${cfg.maxEvalConcurrency}）评估 ${candidates.length} 个候选...`,
+    `官方正式验证（主挡位=${formatBudgetLevel(evalLevel)}${extraLevels.length > 0 ? `, 对照=${formatBudgetLevel(extraLevels[0])}` : ""}, seeds=${cfg.evalSeeds}, 并发=${cfg.maxEvalConcurrency}）评估 ${candidates.length} 个候选...`,
   );
 
   const fullResults = await Promise.all(
@@ -761,20 +948,26 @@ export async function evaluateBatch(opts: {
         : null;
       const collectDir = pool ? path.join(cdir, "eval_artifacts") : null;
       const curChampion = cfg.goal === "solution" && pool ? pool.bestSolution() : null;
+      const curMidElite = cfg.goal === "solution" && pool ? pool.sampleMidTierForWarmEval() : null;
       const curMate = curChampion && pool ? pool.sampleDistinctMate(curChampion.id) : null;
+      const extraTaskCount = extraLevels.length + (curChampion ? 1 : 0) + (curMidElite ? 1 : 0);
       const { report, summary } = await runOfficialVerifier({
         problem,
         candidatePath: ind.codePath,
-        budget: cfg.evalFullBudget,
+        budgetLevel: evalLevel,
+        extraBudgetLevels: extraLevels,
         seeds: cfg.evalSeeds,
         jsonOut: fullJson,
         artifactOut: artOut,
         collectAllArtifactsDir: collectDir,
         warmEvalInitPath: curChampion?.filePath ?? null,
         warmEvalBaseObjective: curChampion?.objective ?? null,
+        warmEvalMidInitPath: curMidElite?.filePath ?? null,
+        warmEvalMidBaseObjective: curMidElite?.objective ?? null,
         warmEvalMatePath: curMate?.filePath ?? null,
         warmEvalPoolDir: curChampion && pool ? pool.activePoolDir : null,
-        seedConcurrency: curChampion ? Math.max(3, seedConcurrency ?? 1) : seedConcurrency,
+        // 4 岛 × 4 核 = 16 核满载一轮完成（两个 R-1=30s 子任务自动共享第 4 核刚好 60s，零排队！）
+        seedConcurrency: Math.min(4, Math.max(2 + extraTaskCount, seedConcurrency ?? 1)),
         allowMultithread: cfg.allowMultithread,
         frameworkHardLineLimit: cfg.codeLineHardLimit,
         signal,

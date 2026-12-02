@@ -122,6 +122,8 @@ export class SolutionPool {
   readonly championMetaPath: string;
   readonly direction: Direction;
   readonly poolSize: number;
+  /** 精英区席位上限（前 ~70%），剩余 ~30% 作为远距异盆地多样性保护区 */
+  readonly eliteSlots: number;
   readonly minCrowdingDistance: number;
   /** 若设置，则本实例仅做只读查询，`admit()` 通过原子文件投递至该队列目录，避免与后台守护进程写冲突 */
   readonly inboxDir?: string;
@@ -136,6 +138,8 @@ export class SolutionPool {
 
   private seqCounter = 0;
   private readonly sigCache = new Map<string, ParsedSolutionSignature>();
+  /** 记录已出现过的在池及历史入池解哈希，用于识别原样复制已有池解的虚假热启改进 */
+  private readonly knownHashes = new Set<string>();
 
   constructor(opts: {
     runDir: string;
@@ -148,7 +152,8 @@ export class SolutionPool {
     this.problem = opts.problem;
     this.direction = opts.problem.objective.direction;
     this.poolSize = Math.max(4, opts.poolSize ?? 24);
-    this.minCrowdingDistance = opts.minCrowdingDistance ?? 0.03;
+    this.eliteSlots = Math.max(2, Math.min(this.poolSize - 1, Math.ceil(this.poolSize * 0.7)));
+    this.minCrowdingDistance = opts.minCrowdingDistance ?? 0.12;
     this.inboxDir = opts.inboxDir ? path.resolve(opts.inboxDir) : undefined;
     this.solutionsDir = path.join(this.runDir, "solutions");
     this.activePoolDir = path.join(this.solutionsDir, "active_pool");
@@ -181,6 +186,18 @@ export class SolutionPool {
     this.sortSolutions();
     for (const s of this.solutions) {
       this.getSignature(s);
+      if (s.hash) this.knownHashes.add(s.hash);
+    }
+  }
+
+  /** 检查磁盘上的候选解文件是否与当前或历史入池解逐内容完全相同（用于杜绝透传池解刷假热改） */
+  hasHashOfFile(solutionPath: string): boolean {
+    try {
+      if (!fs.existsSync(solutionPath)) return false;
+      const hash = sha256Hex(normalizeSolutionText(fs.readFileSync(solutionPath, "utf-8")));
+      return this.knownHashes.has(hash) || this.solutions.some((s) => s.hash === hash);
+    } catch {
+      return false;
     }
   }
 
@@ -268,37 +285,100 @@ export class SolutionPool {
     const isNewBest =
       this.bestObjective === null || isObjectiveBetter(this.direction, opts.objective, this.bestObjective);
 
-    // 决定是否入池以及替换槽位（确定性拥挤替换，保证多盆地多样性与全局最优永不丢失）
+    // 决定是否入池以及替换槽位（精英区 + 远距异盆地多样性保护区双层拥挤替换，杜绝同盆地微扰洗池）
     let replaceIndex = -1;
-    if (this.solutions.length < this.poolSize) {
+    let nearestIdx = -1;
+    let nearestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < this.solutions.length; i++) {
+      const d = computeSolutionDistance(candSig, this.getSignature(this.solutions[i]));
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearestIdx = i;
+      }
+    }
+
+    if (nearestIdx >= 0 && nearestDist < this.minCrowdingDistance) {
+      // 同盆地近邻（结构距离 < minCrowdingDistance）：仅当严格优于近邻时原地升级替换，严禁等值微扰扩散占槽
+      if (isObjectiveBetter(this.direction, opts.objective, this.solutions[nearestIdx].objective)) {
+        replaceIndex = nearestIdx;
+      } else {
+        return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
+      }
+    } else if (this.solutions.length < this.poolSize) {
       replaceIndex = this.solutions.length;
     } else {
-      let nearestIdx = -1;
-      let nearestDist = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < this.solutions.length; i++) {
-        const d = computeSolutionDistance(candSig, this.getSignature(this.solutions[i]));
-        if (d < nearestDist) {
-          nearestDist = d;
-          nearestIdx = i;
+      // 全新独立盆地（与池内所有解距离均 >= minCrowdingDistance）
+      const candOriented = orientMetric(this.direction, opts.objective);
+      const bestOriented = orientMetric(this.direction, this.solutions[0].objective);
+      const eliteLastIdx = Math.min(this.eliteSlots - 1, this.solutions.length - 1);
+      const eliteWorstOriented = orientMetric(this.direction, this.solutions[eliteLastIdx].objective);
+      const entersElite = isObjectiveBetter(
+        this.direction,
+        opts.objective,
+        this.solutions[eliteLastIdx].objective,
+      );
+
+      // 多样性保护区质量护栏（尺度无关）：未进精英区的新盆地须落在合理质量带内，防止极差解占坑
+      const maxAllowedGap = Math.max(
+        Math.abs(bestOriented) * 0.18,
+        (eliteWorstOriented - bestOriented) * 2.5,
+        1e-6,
+      );
+      if (!entersElite && candOriented - bestOriented > maxAllowedGap) {
+        return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
+      }
+
+      // 将新解与现有解合并，前 eliteSlots 锁定精英区，剩余候选按「距精英区最小结构距离 − 质量惩罚」淘汰最低者
+      type PoolCand = {
+        idx: number;
+        objective: number;
+        elapsedWallSecs: number;
+        sig: ParsedSolutionSignature;
+      };
+      const all: PoolCand[] = this.solutions.map((s, i) => ({
+        idx: i,
+        objective: s.objective,
+        elapsedWallSecs: s.elapsedWallSecs,
+        sig: this.getSignature(s),
+      }));
+      all.push({
+        idx: -1,
+        objective: opts.objective,
+        elapsedWallSecs: opts.elapsedWallSecs,
+        sig: candSig,
+      });
+      all.sort((a, b) => {
+        const oa = orientMetric(this.direction, a.objective);
+        const ob = orientMetric(this.direction, b.objective);
+        if (oa !== ob) return oa - ob;
+        return a.elapsedWallSecs - b.elapsedWallSecs || a.idx - b.idx;
+      });
+
+      const elites = all.slice(0, this.eliteSlots);
+      const overflow = all.slice(this.eliteSlots);
+      const newBestOriented = orientMetric(this.direction, elites[0].objective);
+
+      let dropCand = overflow[0];
+      let lowestDivScore = Number.POSITIVE_INFINITY;
+      for (const item of overflow) {
+        let minDistToElite = Number.POSITIVE_INFINITY;
+        for (const el of elites) {
+          const d = computeSolutionDistance(item.sig, el.sig);
+          if (d < minDistToElite) minDistToElite = d;
+        }
+        const normGap =
+          Math.max(0, orientMetric(this.direction, item.objective) - newBestOriented) / maxAllowedGap;
+        const divScore = minDistToElite - 0.35 * normGap;
+        if (divScore < lowestDivScore) {
+          lowestDivScore = divScore;
+          dropCand = item;
         }
       }
 
-      if (nearestIdx >= 0 && nearestDist < this.minCrowdingDistance) {
-        // 与已有盆地非常接近：仅当严格优于近邻时原地升级替换
-        if (isObjectiveBetter(this.direction, opts.objective, this.solutions[nearestIdx].objective)) {
-          replaceIndex = nearestIdx;
-        } else {
-          return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
-        }
-      } else {
-        // 全新盆地：只要严格优于池中最差解即可替换最差解
-        const worstIdx = this.solutions.length - 1;
-        if (isObjectiveBetter(this.direction, opts.objective, this.solutions[worstIdx].objective)) {
-          replaceIndex = worstIdx;
-        } else {
-          return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
-        }
+      if (dropCand.idx === -1) {
+        return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
       }
+      replaceIndex = dropCand.idx;
     }
 
     this.seqCounter += 1;
@@ -324,6 +404,7 @@ export class SolutionPool {
       foundAt: nowTimestamp(),
     };
     this.sigCache.set(rec.id, candSig);
+    this.knownHashes.add(hash);
 
     if (replaceIndex >= this.solutions.length) {
       this.solutions.push(rec);
@@ -424,24 +505,66 @@ export class SolutionPool {
     });
   }
 
-  /** 按策略从精英解池抽取热启动父解（用于多核深水精修与破壁） */
-  sampleForWarmStart(strategy: "best" | "tournament" | "diverse"): SolutionRecord | null {
+  /** 按策略从精英解池抽取热启动父解（冲刺期强聚焦 Top 精英尖点，非冲刺期兼顾异盆地广度） */
+  sampleForWarmStart(strategy: "best" | "tournament" | "diverse", sprintMode = false): SolutionRecord | null {
     const n = this.solutions.length;
     if (n === 0) return null;
     if (n === 1 || strategy === "best") return this.solutions[0];
     if (strategy === "tournament") {
-      let picked = this.solutions[Math.floor(Math.random() * n)];
+      // 冲刺期聚焦前 4 顶尖精英，避免把热启算力浪费在中浅水盆地
+      const span = sprintMode ? Math.min(n, 4) : n;
+      let picked = this.solutions[Math.floor(Math.random() * span)];
       for (let k = 0; k < 2; k++) {
-        const cand = this.solutions[Math.floor(Math.random() * n)];
+        const cand = this.solutions[Math.floor(Math.random() * span)];
         if (isObjectiveBetter(this.direction, cand.objective, picked.objective)) {
           picked = cand;
         }
       }
       return picked;
     }
-    // diverse：优先从前半池或较远盆地中均匀采样，防止所有核塌缩到同一局部坑
-    const span = Math.min(n, Math.max(4, Math.ceil(n * 0.75)));
-    return this.solutions[Math.floor(Math.random() * span)];
+    // diverse：优先从多样性保护区及中后段异盆地采样，防止所有核塌缩到同一局部坑
+    if (n > this.eliteSlots && Math.random() < 0.65) {
+      const divCount = n - this.eliteSlots;
+      return this.solutions[this.eliteSlots + Math.floor(Math.random() * divCount)];
+    }
+    return this.solutions[Math.floor(Math.random() * n)];
+  }
+
+  /** 返回当前在池最顶尖 Top-K 解的来源算法 ID 集合（用于保护头部解贡献者不被误休眠） */
+  topContributorAlgorithmIds(topK = 3): Set<string> {
+    const out = new Set<string>();
+    for (const s of this.solutions.slice(0, Math.max(1, topK))) {
+      if (s.sourceAlgorithmId) out.add(s.sourceAlgorithmId);
+    }
+    return out;
+  }
+
+  /** 返回当前解池内冷启动（含 eval）与热启动各自的最佳解记录，用于前台冷热分工态势诊断 */
+  coldWarmBestBreakdown(): { coldBest: SolutionRecord | null; warmBest: SolutionRecord | null } {
+    let coldBest: SolutionRecord | null = null;
+    let warmBest: SolutionRecord | null = null;
+    for (const s of this.solutions) {
+      if (s.sourceMode === "warm") {
+        if (!warmBest || isObjectiveBetter(this.direction, s.objective, warmBest.objective)) {
+          warmBest = s;
+        }
+      } else {
+        if (!coldBest || isObjectiveBetter(this.direction, s.objective, coldBest.objective)) {
+          coldBest = s;
+        }
+      }
+    }
+    return { coldBest, warmBest };
+  }
+
+  /** 挑选一个严格弱于全局最优的中上层次精英解（用于官方双层级热启评测，避免最优解饱和后全员 Δ=+0 零梯度） */
+  sampleMidTierForWarmEval(): SolutionRecord | null {
+    const best = this.bestSolution();
+    if (!best || this.solutions.length < 2) return null;
+    const worse = this.solutions.filter((s) => isObjectiveBetter(this.direction, best.objective, s.objective));
+    if (worse.length === 0) return null;
+    const targetIdx = Math.min(worse.length - 1, Math.floor(worse.length * 0.45));
+    return worse[targetIdx];
   }
 
   /** 为给定主父解挑选一个「结构距离最远」的异盆地配偶解（供 `--init-mate` 跨盆地交叉/路径重连使用） */
@@ -481,9 +604,16 @@ export class SolutionPool {
     if (!best) return "（解池为空，尚未获得有效解）";
     const stagnantSecs = Math.max(0, nowWallSecs - this.lastImprovedWallSecs);
     const avgDist = this.averagePairwiseDistance();
+    const worstObj = this.solutions[this.solutions.length - 1]?.objective;
+    const { coldBest, warmBest } = this.coldWarmBestBreakdown();
+    const cwTag =
+      coldBest || warmBest
+        ? ` | 冷启最优=${coldBest ? `${coldBest.objective}(${coldBest.sourceAlgorithmId})` : "-"} / 热启最优=${warmBest ? `${warmBest.objective}(${warmBest.sourceAlgorithmId})` : "-"}`
+        : "";
+    const rangeTag = worstObj !== undefined ? `（目标跨度=${best.objective}..${worstObj}，精英${this.eliteSlots}+多样性${this.poolSize - this.eliteSlots}）` : "";
     const lines = [
       `- **历史全局最优解**：\`${best.id}\` | 目标=\`${best.objective}\` | 来源=\`${best.sourceAlgorithmId}\`（${best.sourceAlgorithmName}, mode=${best.sourceMode}）| 发现于 \`${formatDurationSecs(best.elapsedWallSecs)}\` | 文件=\`${best.filePath}\``,
-      `- **解池状态**：在池 ${this.solutions.length}/${this.poolSize} 个不同盆地解 | 累计验算 ${this.totalEvaluated} 次、入池 ${this.totalAdmitted} 次 | 平均结构距离=${(avgDist * 100).toFixed(1)}% | 距上次破纪录已过 \`${formatDurationSecs(stagnantSecs)}\` | 活跃解目录=\`${this.activePoolDir}\``,
+      `- **解池状态**：在池 ${this.solutions.length}/${this.poolSize} 个不同盆地解${rangeTag}${cwTag} | 累计验算 ${this.totalEvaluated} 次、入池 ${this.totalAdmitted} 次 | 平均结构距离=${(avgDist * 100).toFixed(1)}% | 距上次破纪录已过 \`${formatDurationSecs(stagnantSecs)}\` | 活跃解目录=\`${this.activePoolDir}\``,
     ];
     const topList = this.solutions.slice(0, maxRows).map((s, idx) => {
       const distToBest =
