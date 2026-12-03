@@ -185,6 +185,7 @@ export interface RegisteredOperator {
   manifest: OperatorManifest;
   dir: string;
   sourceHash: string;
+  parentOperatorId?: string;
   importedFrom?: string;
   registeredAtMs: number;
   built: boolean;
@@ -212,6 +213,10 @@ export interface RegisteredOperator {
   discountedCost: number;
   bestObjective: number | null;
   lastDispatchedSeq: number;
+  /** 最近一次实测的算子微架构遥测（外层迭代/s、候选吞吐/s、尾段停滞占比） */
+  lastOuterRate?: number | null;
+  lastCandidateRate?: number | null;
+  lastStagnantFraction?: number | null;
 }
 
 /** 经 score.ts 官方验算的单个解档案 */
@@ -248,6 +253,8 @@ export interface FrontierEntry {
   solution: SolutionRecord;
   originOperatorId: string;
   polishAttempts: number;
+  /** 记录已尝试抛光过本条目的 refiner ID 及次数，确保新升级/新注册强 refiner 上线时可自动重抛 */
+  polishedBy?: Record<string, number>;
   createdAtMs: number;
 }
 
@@ -294,6 +301,8 @@ export interface ResearchTicket {
   role: OperatorRole;
   title: string;
   hypothesis: string;
+  /** 可选父算子 ID：指定时将父算子源码预复制到新算子目录，支持单假说微创/提速/消融迭代 */
+  parentOperatorId?: string;
   targetHardware: "cpu" | "gpu" | "external_solver" | "hybrid";
   priority: "high" | "medium" | "low";
   status: "pending" | "active" | "completed" | "falsified" | "failed";

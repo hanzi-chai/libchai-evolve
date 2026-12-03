@@ -137,6 +137,79 @@ export class BasinGraph {
     return out;
   }
 
+  /**
+   * 识别在只读附加 metrics 子维度上占据非支配极值的帕累托锚点 ID（问题无关、零偏好方向先验）。
+   * 仅在某指标存在严格方差时，选出该维度唯一或主目标最优的 min/max 极值持有者，数量上限受 maxAnchors 约束。
+   */
+  private findSubmetricAnchorIds(
+    items: Array<{ id: string; objective: number; metrics?: Record<string, number> }>,
+    maxAnchors: number,
+  ): Set<string> {
+    if (items.length === 0 || maxAnchors <= 0) return new Set();
+    const keys = new Set<string>();
+    for (const it of items) {
+      if (!it.metrics) continue;
+      for (const [k, v] of Object.entries(it.metrics)) {
+        if (Number.isFinite(v)) keys.add(k);
+      }
+    }
+    const dir = this.problem.objective.direction;
+    const byBetterObj = (a: { id: string; objective: number }, b: { id: string; objective: number }) =>
+      orientScore(b.objective, dir) - orientScore(a.objective, dir);
+
+    const candidates = new Map<string, number>(); // id -> objective
+    for (const k of keys) {
+      const vals: Array<{ item: { id: string; objective: number; metrics?: Record<string, number> }; v: number }> = [];
+      for (const it of items) {
+        const v = it.metrics?.[k];
+        if (typeof v === "number" && Number.isFinite(v)) vals.push({ item: it, v });
+      }
+      if (vals.length < 2) continue;
+      let minV = vals[0]!.v;
+      let maxV = vals[0]!.v;
+      for (const x of vals) {
+        if (x.v < minV) minV = x.v;
+        if (x.v > maxV) maxV = x.v;
+      }
+      if (!(maxV - minV > 1e-12)) continue;
+
+      const mins = vals.filter((x) => Math.abs(x.v - minV) <= 1e-12).map((x) => x.item).sort(byBetterObj);
+      const maxs = vals.filter((x) => Math.abs(x.v - maxV) <= 1e-12).map((x) => x.item).sort(byBetterObj);
+      if (mins[0]) candidates.set(mins[0].id, mins[0].objective);
+      if (maxs[0]) candidates.set(maxs[0].id, maxs[0].objective);
+    }
+
+    const sorted = [...candidates.entries()]
+      .map(([id, objective]) => ({ id, objective }))
+      .sort(byBetterObj);
+    return new Set(sorted.slice(0, maxAnchors).map((x) => x.id));
+  }
+
+  /** 按主目标淘汰最差非锚点宏观盆地（至少 75% 席位完全由主目标支配，至多 25% 额外名额用于拯救持有全局 metrics 极值的尾部盆地） */
+  private pickEvictableMacroBasin(reps: Array<{ basin: MacroBasin; best: SolutionRecord }>): MacroBasin | null {
+    if (reps.length < this.maxMacroBasins) return null;
+    const maxAnchors = Math.max(1, Math.floor(this.maxMacroBasins / 4));
+    const safePrimaryCount = Math.max(1, reps.length - maxAnchors);
+    const safePrimaryIds = new Set(reps.slice(0, safePrimaryCount).map((r) => r.basin.id));
+    // 求全局子指标极值集合（不限数量），再仅对处于尾部待淘汰区的极值盆地分配至多 maxAnchors 个保护席位
+    const allExtremes = this.findSubmetricAnchorIds(
+      reps.map((r) => ({ id: r.basin.id, objective: r.basin.bestObjective, metrics: r.best.metrics })),
+      reps.length,
+    );
+    const protectedTailIds = new Set<string>();
+    for (const r of reps) {
+      if (safePrimaryIds.has(r.basin.id)) continue;
+      if (allExtremes.has(r.basin.id) && protectedTailIds.size < maxAnchors) {
+        protectedTailIds.add(r.basin.id);
+      }
+    }
+    for (let i = reps.length - 1; i >= 0; i--) {
+      const b = reps[i]!.basin;
+      if (!protectedTailIds.has(b.id)) return b;
+    }
+    return reps[reps.length - 1]!.basin;
+  }
+
   getWorstPoolObjective(): number | null {
     const reps = this.getRankedBasinReps();
     if (reps.length === 0) return this.state.referenceObjective;
@@ -351,8 +424,8 @@ export class BasinGraph {
         };
       }
     } else {
-      // 新宏观盆地候选：若主池未满，或优于主池最弱宏观盆地，则直接开新宏观盆地
-      const worstMacro = reps.length >= this.maxMacroBasins ? reps[reps.length - 1]!.basin : null;
+      // 新宏观盆地候选：若主池未满，或优于主池最弱非锚点宏观盆地，则直接开新宏观盆地
+      const worstMacro = this.pickEvictableMacroBasin(reps);
       const canOpenDirectly =
         worstMacro === null || isStrictlyBetter(input.objective, worstMacro.bestObjective, objSpec);
 
@@ -392,7 +465,7 @@ export class BasinGraph {
       }
 
       // 主池已满且暂不如主池最弱盆地，但属于全新宏观拓扑 -> 放进 Frontier 待抛光缓冲保护！
-      // 仅对冷启新构型或桥接新构型开放，保留最有潜力的若干个
+      // 保留至少 75% 主目标优胜席位，并为其余席位保留 metrics 子维度帕累托极值候选
       if (isCold || (input.parentIds && input.parentIds.length >= 2)) {
         const frontierBasinId = `frontier_${String(nextSeq).padStart(4, "0")}`;
         const worstFront =
@@ -408,6 +481,7 @@ export class BasinGraph {
             solution: record,
             originOperatorId: originOpId,
             polishAttempts: 0,
+            polishedBy: {},
             createdAtMs: Date.now(),
           });
           const dir = objSpec.direction;
@@ -415,7 +489,21 @@ export class BasinGraph {
             (a, b) => orientScore(b.solution.objective, dir) - orientScore(a.solution.objective, dir),
           );
           if (this.state.frontier.length > this.maxFrontier) {
-            this.state.frontier.length = this.maxFrontier;
+            const keepPrimary = Math.max(1, Math.ceil(this.maxFrontier * 0.75));
+            const head = this.state.frontier.slice(0, keepPrimary);
+            const tail = this.state.frontier.slice(keepPrimary);
+            const slotsLeft = this.maxFrontier - head.length;
+            const tailAnchorIds = this.findSubmetricAnchorIds(
+              this.state.frontier.map((f) => ({
+                id: f.solution.id,
+                objective: f.solution.objective,
+                metrics: f.solution.metrics,
+              })),
+              slotsLeft,
+            );
+            const tailProtected = tail.filter((f) => tailAnchorIds.has(f.solution.id));
+            const tailRest = tail.filter((f) => !tailAnchorIds.has(f.solution.id));
+            this.state.frontier = [...head, ...tailProtected, ...tailRest].slice(0, this.maxFrontier);
           }
           this.persistAndSyncActivePool();
           return {
@@ -504,14 +592,31 @@ export class BasinGraph {
     return 1.0;
   }
 
-  /** 弹出一个待抛光的 Frontier 条目（供快速 refiner 抛光检验新拓扑潜力） */
-  pickFrontierCandidate(): FrontierEntry | null {
-    const pending = this.state.frontier.filter((f) => f.polishAttempts < 2);
+  /**
+   * 弹出一个待抛光的 Frontier 条目：
+   * - 传入 operatorId 时，优先返回尚末被该精修算子抛光过的高优条目（最多允许跨不同 refiner 复抛 4 次）；
+   * - 因此每当更强新 refiner 上线时，现有高潜 Frontier 会自动获得重抛刷新机会。
+   */
+  pickFrontierCandidate(operatorId?: string): FrontierEntry | null {
+    const maxTotalAttempts = operatorId ? 4 : 2;
+    const pending = this.state.frontier.filter((f) => {
+      if (f.polishAttempts >= maxTotalAttempts) return false;
+      if (!operatorId) return f.polishAttempts < 2;
+      return (f.polishedBy?.[operatorId] ?? 0) < 1;
+    });
     if (pending.length === 0) return null;
-    // 优先抛光尚未抛光过且目标相对较好的新构型
-    pending.sort((a, b) => a.polishAttempts - b.polishAttempts);
+    const dir = this.problem.objective.direction;
+    pending.sort(
+      (a, b) =>
+        a.polishAttempts - b.polishAttempts ||
+        orientScore(b.solution.objective, dir) - orientScore(a.solution.objective, dir),
+    );
     const pick = pending[0]!;
     pick.polishAttempts += 1;
+    if (operatorId) {
+      pick.polishedBy = pick.polishedBy ?? {};
+      pick.polishedBy[operatorId] = (pick.polishedBy[operatorId] ?? 0) + 1;
+    }
     writeJsonAtomic(this.statePath, this.state);
     return pick;
   }
@@ -527,7 +632,7 @@ export class BasinGraph {
   /**
    * 计算当前解池的未枯竭鲜度 Φ ∈ [0, 1]：
    * - 头部宏观盆地与活跃 refiner/recombiner 组合的平均未枯竭权重；
-   * - 有待抛光 Frontier 新拓扑时平滑提升鲜度；
+   * - 若仍有待活跃非发证 refiner 抛光/重抛的 Frontier 新拓扑时平滑提升鲜度；
    * - 若无任何活跃利用算子或尚无解入池，返回 0（完全转向探索）。
    */
   computeFreshness(activeOperators: RegisteredOperator[]): number {
@@ -562,8 +667,13 @@ export class BasinGraph {
     }
 
     const basePhi = totalPairs > 0 ? sumWeight / totalPairs : 0;
-    const unpolishedFrontier = this.state.frontier.filter((f) => f.polishAttempts < 2).length;
-    const frontierBoost = unpolishedFrontier > 0 && refiners.length > 0 ? 0.25 : 0;
+    const heuristicRefiners = refiners.filter((o) => !o.manifest.supports?.certificates);
+    const unpolishedFrontier = this.state.frontier.some(
+      (f) =>
+        f.polishAttempts < 4 &&
+        heuristicRefiners.some((op) => (f.polishedBy?.[op.manifest.id] ?? 0) < 1),
+    );
+    const frontierBoost = unpolishedFrontier && refiners.length > 0 ? 0.25 : 0;
     return Math.max(0, Math.min(1, basePhi + frontierBoost));
   }
 

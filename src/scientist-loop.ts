@@ -253,12 +253,19 @@ export function writeRunReport(opts: {
     }
   }
 
+  const formatRate = (n?: number | null) => {
+    if (n === undefined || n === null || !Number.isFinite(n) || n <= 0) return "-";
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return n.toFixed(0);
+  };
+
   lines.push(
     "",
     "## ComputeFabric 异构算子贡献与资源归因榜",
     "",
-    "| 算子 ID | 名称 | 角色 | 资源 | 状态 | 阶梯(t0×2^k) | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 最优 | 折扣回报率 | CPU/GPU 耗时 |",
-    "| --- | --- | --- | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |",
+    "| 算子 ID | 名称 | 角色 | 父算子 | 资源 | 状态 | 阶梯(t0×2^k) | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 速率(外/候/停滞) | 最优 | 折扣回报率 | CPU/GPU 耗时 |",
+    "| --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: |",
   );
   const sortedOps = [...opts.telemetry.operators].sort((a, b) => {
     const ra = a.discountedCost > 0 ? a.discountedReward / a.discountedCost : 0;
@@ -270,8 +277,13 @@ export function writeRunReport(opts: {
     const curBudget = op.baseBudgetSecs * 2 ** op.budgetLevel;
     const owned = opts.telemetry.ownedBasinsByOrigin[op.manifest.id] ?? 0;
     const ds = `${op.downstreamRecords ?? 0}/${op.downstreamMacroBasins ?? 0}/${op.downstreamImprovements ?? 0}`;
+    const stag =
+      op.lastStagnantFraction !== undefined && op.lastStagnantFraction !== null
+        ? `${(op.lastStagnantFraction * 100).toFixed(0)}%`
+        : "-";
+    const perf = `${formatRate(op.lastOuterRate)}/${formatRate(op.lastCandidateRate)}/${stag}`;
     lines.push(
-      `| \`${op.manifest.id}\` | ${op.manifest.name} | \`${op.manifest.role}\` | ${op.manifest.resources.minCores}-${op.manifest.resources.maxCores}c/${op.manifest.resources.gpuSlots}g | ${op.retired ? "淘汰" : "活跃"} | ${op.baseBudgetSecs.toFixed(0)}s×2^${op.budgetLevel} (${curBudget.toFixed(0)}s) | ${op.runs}(${op.validRuns}) | ${op.records}/${op.newMacroBasins}/${op.improvements}/${op.certificatesIssued} | ${ds} (现占${owned}盆) | ${formatObjective(op.bestObjective)} | ${rate} | ${op.totalCpuSecs.toFixed(0)}s/${op.totalGpuSecs.toFixed(0)}s |`,
+      `| \`${op.manifest.id}\` | ${op.manifest.name} | \`${op.manifest.role}\` | \`${op.parentOperatorId ?? "-"}\` | ${op.manifest.resources.minCores}-${op.manifest.resources.maxCores}c/${op.manifest.resources.gpuSlots}g | ${op.retired ? "淘汰" : "活跃"} | ${op.baseBudgetSecs.toFixed(0)}s×2^${op.budgetLevel} (${curBudget.toFixed(0)}s) | ${op.runs}(${op.validRuns}) | ${op.records}/${op.newMacroBasins}/${op.improvements}/${op.certificatesIssued} | ${ds} (现占${owned}盆) | ${perf} | ${formatObjective(op.bestObjective)} | ${rate} | ${op.totalCpuSecs.toFixed(0)}s/${op.totalGpuSecs.toFixed(0)}s |`,
     );
   }
 
@@ -424,17 +436,23 @@ export async function runSession(opts: RunSessionOptions): Promise<{
       role: OperatorRole;
       title: string;
       hypothesis: string;
+      parent_operator_id?: string | null;
       target_hardware: "cpu" | "gpu" | "external_solver" | "hybrid";
       priority: "high" | "medium" | "low";
     }>,
   ) => {
     for (const item of rawList) {
       sciState.ticketSeq += 1;
+      const parentId =
+        typeof item.parent_operator_id === "string" && item.parent_operator_id.trim()
+          ? item.parent_operator_id.trim()
+          : undefined;
       sciState.tickets.push({
         id: `t_${String(sciState.ticketSeq).padStart(3, "0")}`,
         role: item.role,
         title: item.title,
         hypothesis: item.hypothesis,
+        parentOperatorId: parentId,
         targetHardware: item.target_hardware,
         priority: item.priority,
         status: "pending",
@@ -531,6 +549,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
   const runningWorkers = new Set<Promise<void>>();
   let chiefRunning = false;
   let ticketsCompletedSinceChief = 0;
+  let endgameAnnounced = false;
 
   // 断点续跑时安全收敛上次中断时处于 active 状态的工单：已注册算子的标为 completed，未完成的回退 pending
   if (opts.resumeDir) {
@@ -562,6 +581,29 @@ export async function runSession(opts: RunSessionOptions): Promise<{
     const opId = `op_${String(sciState.operatorSeq).padStart(3, "0")}_${ticket.role}`;
     const opDir = path.join(runDir, "operators", opId);
     ensureDir(opDir);
+    if (ticket.parentOperatorId) {
+      const parentOp = fabric.getOperators().find((o) => o.manifest.id === ticket.parentOperatorId);
+      const srcDir = parentOp?.dir ?? path.join(runDir, "operators", ticket.parentOperatorId);
+      if (fs.existsSync(srcDir)) {
+        fs.cpSync(srcDir, opDir, {
+          recursive: true,
+          filter: (src) => {
+            const base = path.basename(src);
+            return base !== "target" && base !== ".venv" && base !== "__pycache__" && base !== ".git" && base !== "node_modules";
+          },
+        });
+        const mPath = path.join(opDir, "manifest.json");
+        if (fs.existsSync(mPath)) {
+          try {
+            const m = JSON.parse(fs.readFileSync(mPath, "utf-8")) as { id?: string; name?: string };
+            m.id = opId;
+            fs.writeFileSync(mPath, JSON.stringify(m, null, 2), "utf-8");
+          } catch {
+            // 留给 Specialist 按提示修正 manifest.json
+          }
+        }
+      }
+    }
     saveSci();
 
     log(`[工单派发] ${ticket.id} -> ${opId} (${ticket.role}/${ticket.targetHardware})：${ticket.title}`);
@@ -625,6 +667,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
                 totalWallBudgetSecs: opts.wallBudgetSecs,
                 remainingWallSecs: Math.max(10, (deadlineAtMs - Date.now()) / 1000),
                 capacity,
+                parentOperatorId: ticket.parentOperatorId,
                 initPath: rankedNow[0]?.best.filePath,
                 initMatePath: rankedNow[1]?.best.filePath,
                 poolDir: basinGraph.activePoolDir,
@@ -739,6 +782,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
             role: OperatorRole;
             title: string;
             hypothesis: string;
+            parent_operator_id?: string | null;
             target_hardware: "cpu" | "gpu" | "external_solver" | "hybrid";
             priority: "high" | "medium" | "low";
           }>;
@@ -776,6 +820,10 @@ export async function runSession(opts: RunSessionOptions): Promise<{
         chiefRunning = false;
         writeRunReport({ runDir, problem, env, telemetry: fabric.getTelemetry(), basinGraph, tickets: sciState.tickets });
       }
+    } else if (!endgameAnnounced) {
+      endgameAnnounced = true;
+      fabric.enterEndgameSprint();
+      log(`\n[终局全核冲刺] 剩余 ${formatDuration(remainingSecs)}（不足 2×实测工单周期 ${medianTicketSecs.toFixed(0)}s），停止派生新工单并收敛算力深挖头部盆地与未完前沿`);
     }
 
     writeRunReport({ runDir, problem, env, telemetry: fabric.getTelemetry(), basinGraph, tickets: sciState.tickets });

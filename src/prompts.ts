@@ -78,6 +78,10 @@ export const CHIEF_SCIENTIST_SCHEMA: Record<string, unknown> = {
           role: { type: "string", enum: ["generator", "recombiner", "refiner", "analyst"] },
           title: { type: "string" },
           hypothesis: { type: "string" },
+          parent_operator_id: {
+            type: "string",
+            description: "可选：若基于现有算子目录微创进化/消融/硬件提速，填其 ID；全新范式工单留空",
+          },
           target_hardware: { type: "string", enum: ["cpu", "gpu", "external_solver", "hybrid"] },
           priority: { type: "string", enum: ["high", "medium", "low"] },
         },
@@ -119,9 +123,14 @@ const OPERATOR_PROTOCOL_SPEC = `## 异构算子统一协议（manifest.json + CL
   "reported_objective": 0.123,
   "certificate": "improved | proven_infeasible | stagnated",
   "certificate_scope": "可选，精确子问题/邻域签名",
-  "metrics": {}
+  "metrics": {
+    "outer_moves_per_sec": 12345.0,
+    "candidate_evals_per_sec": 12000000.0,
+    "stagnant_fraction": 0.25
+  }
 }
 \`\`\`
+- 强烈建议在 \`metrics\` 中客观上报实际吞吐（外层迭代速 \`outer_moves_per_sec\` / 候选评估速 \`candidate_evals_per_sec\`）与尾段停滞占比（\`stagnant_fraction\`），供首席科学家诊断内核性能瓶颈；
 - 当精确求解器（如 CP-SAT/MIP/MaxSAT/分支定界）数学证明在所选子空间/双亲域内严格不存在更优解时，请返回 \`"certificate": "proven_infeasible"\`，框架将立刻剪除该枯竭方向并自动将算力转向探索新盆地。`;
 
 export function buildScoutPrompt(opts: {
@@ -173,6 +182,9 @@ export function buildSpecialistPrompt(opts: {
     opts.telemetry.bestObjective !== null
       ? `${formatObjective(opts.telemetry.bestObjective)}（文件：\`${opts.bestSolutionPath ?? "-"}\`）`
       : "暂无有效解";
+  const parentNote = opts.ticket.parentOperatorId
+    ? `- **继承父算子**：\`${opts.ticket.parentOperatorId}\`（父算子源码已预复制到 \`${opts.operatorDir}\`；请在继承其已验证高速内核/数据结构基础上执行单假说微创进化、消融或提速，并确保 \`manifest.json\` 的 \`id\` 为 \`"${opts.operatorId}"\`，切忌从零退化重写）\n`
+    : "";
   return `你是 **libchai-evolve v4** 异构运筹自治实验室的专家研发科学家（Specialist）。
 
 ## 本次研发工单（\`${opts.ticket.id}\`）
@@ -181,6 +193,7 @@ export function buildSpecialistPrompt(opts: {
 - **核心假说**：${opts.ticket.hypothesis}
 - **目标算力形态**：\`${opts.ticket.targetHardware}\`
 - **目标算子目录**：\`${opts.operatorDir}\`（\`manifest.json\` 中 \`id\` 必须填 \`"${opts.operatorId}"\`）
+${parentNote}
 
 ## 当前实况快照
 - 优化目标：\`${opts.problem.objective.direction} ${opts.problem.objective.name}\` | 当前全局最优：${bestStr}
@@ -213,18 +226,29 @@ export function buildChiefScientistPrompt(opts: {
   telemetry: FabricTelemetry;
   tickets: ResearchTicket[];
 }): string {
+  const fmtRate = (n?: number | null) => {
+    if (n === undefined || n === null || !Number.isFinite(n) || n <= 0) return "-";
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return n.toFixed(0);
+  };
   const opRows = opts.telemetry.operators
     .map((o) => {
       const rate = o.discountedCost > 0 ? (o.discountedReward / o.discountedCost).toExponential(2) : "0";
       const owned = opts.telemetry.ownedBasinsByOrigin[o.manifest.id] ?? 0;
       const ds = `${o.downstreamRecords ?? 0}/${o.downstreamMacroBasins ?? 0}/${o.downstreamImprovements ?? 0}`;
-      return `| \`${o.manifest.id}\` | ${o.manifest.name} | \`${o.manifest.role}\` | ${o.manifest.resources.minCores}-${o.manifest.resources.maxCores}c/${o.manifest.resources.gpuSlots}g | ${o.retired ? "已淘汰" : "活跃"} | ${o.runs}(${o.validRuns}) | ${o.records}/${o.newMacroBasins}/${o.improvements}/${o.certificatesIssued} | ${ds} (现占${owned}盆) | ${formatObjective(o.bestObjective)} | ${rate} | ${o.totalCpuSecs.toFixed(0)}s/${o.totalGpuSecs.toFixed(0)}s |`;
+      const stag =
+        o.lastStagnantFraction !== undefined && o.lastStagnantFraction !== null
+          ? `${(o.lastStagnantFraction * 100).toFixed(0)}%`
+          : "-";
+      const perf = `${fmtRate(o.lastOuterRate)}/${fmtRate(o.lastCandidateRate)}/${stag}`;
+      return `| \`${o.manifest.id}\` | ${o.manifest.name} | \`${o.manifest.role}\` | \`${o.parentOperatorId ?? "-"}\` | ${o.manifest.resources.minCores}-${o.manifest.resources.maxCores}c/${o.manifest.resources.gpuSlots}g | ${o.retired ? "已淘汰" : "活跃"} | ${o.runs}(${o.validRuns}) | ${o.records}/${o.newMacroBasins}/${o.improvements}/${o.certificatesIssued} | ${ds} (现占${owned}盆) | ${perf} | ${formatObjective(o.bestObjective)} | ${rate} | ${o.totalCpuSecs.toFixed(0)}s/${o.totalGpuSecs.toFixed(0)}s |`;
     })
     .join("\n");
 
   const recentTickets = opts.tickets
     .slice(-10)
-    .map((t) => `- [${t.status}] \`${t.id}\` (${t.role}/${t.targetHardware}) ${t.title}：${t.summary ?? t.hypothesis}`)
+    .map((t) => `- [${t.status}] \`${t.id}\` (${t.role}/${t.targetHardware}${t.parentOperatorId ? `/继承:${t.parentOperatorId}` : ""}) ${t.title}：${t.summary ?? t.hypothesis}`)
     .join("\n");
 
   return `你是 **libchai-evolve v4** 异构运筹自治实验室的首席科学家（Chief Scientist）。
@@ -240,9 +264,9 @@ export function buildChiefScientistPrompt(opts: {
 ${summarizeCapabilities(opts.env)}
 
 ## ComputeFabric 算子算力归因表
-| ID | 名称 | 角色 | 资源 | 状态 | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 最优 | 折扣回报率 | CPU/GPU 耗时 |
-| --- | --- | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |
-${opRows || "| (暂无算子) | - | - | - | - | - | - | - | - | - | - |"}
+| ID | 名称 | 角色 | 父算子 | 资源 | 状态 | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 速率(外/候/停滞) | 最优 | 折扣回报率 | CPU/GPU 耗时 |
+| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: |
+${opRows || "| (暂无算子) | - | - | - | - | - | - | - | - | - | - | - | - |"}
 
 ## 近期研发工单记录
 ${recentTickets || "（暂无）"}
@@ -253,6 +277,7 @@ ${recentTickets || "（暂无）"}
    - 评估上游 \`generator\` / \`recombiner\` 时，**必须结合「下游(纪/盆/改)｜现占盆」与折扣回报率综合判断**，切勿仅因其直接战果为 \`0/0/0/0\` 就误杀正在源头输送高潜力宏观盆地的上游算子；
    - 评估精确发证算子（\`supports.certificates = true\`）时，应同时计入其「证书」产出——已证毕全部活跃盆地的发证算子会自动停派且不消耗额外算力，仅在出现新盆地或新纪录时自动复检。
 3. 针对真实瓶颈签发 **1～3 张高杠杆新工单（\`new_tickets\`）**：
+   - **支持谱系微创进化（\`parent_operator_id\`）**：若某活跃冠军算子思路有效但受限于吞吐偏低（参考「速率(外/候/停滞)」列）、单局部策略卡死或缺少某一精确/热力学模块，**请填写 \`parent_operator_id\` 继承其目录**，让研发专家直接在其高效内核基础上做微架构提速、单假说增量升级或消融，避免重复造轮子或从零重写降速；若要开拓全新硬件或全新数学范式，则 \`parent_operator_id\` 留空。
    - 若 **Φ 极低（当前宏观盆地已被精修/重组算子证毕枯竭）**：优先签发**全新范式的 \`generator\`** 或**跨盆地结构重表述**工单，绝不继续在死盆地原地打转；
    - 若 **存在可用且长期闲置的硬件通道（如 GPU 或外部求解器）**：思考该硬件通道在该问题上的独特正交价值并签发工单；
    - 若 **新宏观盆地不断涌现但精修不足**：签发更强或更精确的 \`refiner\` / \`recombiner\` 工单。

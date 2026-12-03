@@ -340,6 +340,7 @@ export async function validateAndRegisterOperator(opts: {
   totalWallBudgetSecs: number;
   remainingWallSecs: number;
   capacity: ResourceVector;
+  parentOperatorId?: string;
   initPath?: string;
   initMatePath?: string;
   poolDir?: string;
@@ -438,6 +439,7 @@ export async function validateAndRegisterOperator(opts: {
     manifest,
     dir: path.resolve(opts.opDir),
     sourceHash: hashDirectoryContents(opts.opDir),
+    parentOperatorId: opts.parentOperatorId,
     importedFrom: opts.importedFrom,
     registeredAtMs: Date.now(),
     built: true,

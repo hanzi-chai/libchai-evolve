@@ -145,6 +145,7 @@ export class ComputeFabric {
   private totalGpuSecs = 0;
   private gpuLastActiveMs: number;
   private running = false;
+  private endgameMode = false;
   private abortController = new AbortController();
   private loopPromise: Promise<void> | null = null;
   private wakeResolver: (() => void) | null = null;
@@ -320,6 +321,13 @@ export class ComputeFabric {
     this.loopPromise = this.scheduleLoop();
   }
 
+  /** 进入终局全核冲刺模式：放宽单任务收尾预算上限并优先收敛利用头部宏观盆地 */
+  enterEndgameSprint(): void {
+    if (this.endgameMode) return;
+    this.endgameMode = true;
+    this.wake();
+  }
+
   async stop(waitRunning = true): Promise<void> {
     this.running = false;
     if (!waitRunning) {
@@ -340,11 +348,13 @@ export class ComputeFabric {
     this.persistState();
   }
 
-  /** 按边际收益自标定算子单次运行时间预算（t0 * 2^k，并受剩余总墙钟封顶） */
+  /** 按边际收益自标定算子单次运行时间预算（t0 * 2^k，并受剩余总墙钟封顶；终局冲刺期适当放宽单任务比例） */
   private computeBudgetSecs(op: RegisteredOperator, remainingSecs: number): number {
     const totalWall = Math.max(1, (this.deadlineAtMs - this.startedAtMs) / 1000);
     const raw = op.baseBudgetSecs * 2 ** op.budgetLevel;
-    const cap = Math.min(remainingSecs * 0.65, Math.max(op.baseBudgetSecs * 2, totalWall * 0.22));
+    const remShare = this.endgameMode ? 0.85 : 0.65;
+    const wallShare = this.endgameMode ? 0.35 : 0.22;
+    const cap = Math.min(remainingSecs * remShare, Math.max(op.baseBudgetSecs * 2, totalWall * wallShare));
     return Math.max(Math.min(3, remainingSecs * 0.8), Math.min(raw, cap));
   }
 
@@ -413,7 +423,7 @@ export class ComputeFabric {
           (o) => !o.retired && o.manifest.role === "refiner" && !o.manifest.supports?.certificates,
         );
         const allowFrontierPolish = !op.manifest.supports?.certificates || !hasHeuristicRefiner;
-        const front = allowFrontierPolish ? this.basinGraph.pickFrontierCandidate() : null;
+        const front = allowFrontierPolish ? this.basinGraph.pickFrontierCandidate(op.manifest.id) : null;
         if (front) {
           return {
             op,
@@ -491,13 +501,18 @@ export class ComputeFabric {
 
     const phi = this.basinGraph.computeFreshness(activeOps);
     const hasSolutions = this.basinGraph.getState().macroBasins.length > 0;
-    const hasFrontier = this.basinGraph.getState().frontier.some((f) => f.polishAttempts < 2);
+    const heuristicRefiners = exploiters.filter((o) => o.manifest.role === "refiner" && !o.manifest.supports?.certificates);
+    const hasFrontier = this.basinGraph.getState().frontier.some(
+      (f) => f.polishAttempts < 4 && heuristicRefiners.some((op) => (f.polishedBy?.[op.manifest.id] ?? 0) < 1),
+    );
 
-    // 鲜度 Φ 越高越偏重利用（上限 80% 保留探索底线）；Φ -> 0 自动几乎全量回流 generator
+    // 鲜度 Φ 越高越偏重利用（常规上限 80% 保留探索底线；终局冲刺提升至 95% 聚焦深挖头部盆地）
+    const exploitCap = this.endgameMode ? 0.95 : 0.8;
+    const effectivePhi = this.endgameMode ? Math.max(0.5, phi) : phi;
     const wantExploit =
       hasSolutions &&
       exploiters.length > 0 &&
-      (hasFrontier || generators.length === 0 || Math.random() < Math.min(0.8, 0.8 * phi));
+      (hasFrontier || generators.length === 0 || Math.random() < Math.min(exploitCap, exploitCap * effectivePhi));
 
     const primaryGroup = wantExploit ? exploiters : generators;
     const fallbackGroup = wantExploit ? generators : exploiters;
@@ -590,6 +605,32 @@ export class ComputeFabric {
         cand.op.runs += 1;
         cand.op.totalCpuSecs += cpuCost;
         cand.op.totalGpuSecs += gpuCost;
+
+        // 提取并更新问题无关微架构性能遥测（外层步速、候选评估吞吐、停滞占比）
+        const mm = res.meta?.metrics;
+        if (mm && typeof mm === "object") {
+          const outer =
+            mm.outer_moves_per_sec ??
+            mm.iters_per_sec ??
+            mm.outer_iters_per_sec ??
+            (res.wallSecs > 0
+              ? (mm.single_root_moves ?? mm.polish_moves ?? mm.moves) !== undefined
+                ? Number(mm.single_root_moves ?? mm.polish_moves ?? mm.moves) / res.wallSecs
+                : undefined
+              : undefined);
+          const candRate =
+            mm.candidate_evals_per_sec ?? mm.moves_per_sec ?? mm.evals_per_sec ?? mm.candidates_per_sec;
+          const stag = mm.stagnant_fraction;
+          if (typeof outer === "number" && Number.isFinite(outer) && outer > 0) {
+            cand.op.lastOuterRate = Number(outer.toFixed(1));
+          }
+          if (typeof candRate === "number" && Number.isFinite(candRate) && candRate > 0) {
+            cand.op.lastCandidateRate = Number(candRate.toFixed(1));
+          }
+          if (typeof stag === "number" && Number.isFinite(stag) && stag >= 0 && stag <= 1) {
+            cand.op.lastStagnantFraction = Number(stag.toFixed(3));
+          }
+        }
 
         // 按所属主通道计算归一化成本（GPU 任务按 gpu-sec，CPU 任务按 core-sec）
         const channelCost = Math.max(0.5, cand.allocated.gpuSlots > 0 ? gpuCost : cpuCost);

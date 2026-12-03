@@ -544,3 +544,37 @@ printf '{"certificate":"proven_infeasible","certificate_scope":"exact_block"}\\n
     expect(tel.exhaustedCertificates).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe("7. 子指标帕累托锚点保护、Frontier 新算子重抛与微架构遥测", () => {
+  test("BasinGraph 淘汰时自动保护 metrics 子维度极值锚点，并对新 refiner 刷新 Frontier 重抛资格", async () => {
+    const tmp = makeTempDir("pareto");
+    const prob = makeSyntheticFloatMaxProblem(tmp);
+    const graph = new BasinGraph({ problem: prob, dir: path.join(tmp, "basins"), maxMacroBasins: 4 });
+
+    const w = (name: string, payload: Record<string, unknown>) => {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, JSON.stringify(payload, null, 2));
+      return p;
+    };
+
+    // 4 个互异冷启盆地填满主池，其中 b4 主目标略低(0.82)但在 metrics.aux 上占据唯一极小极值(2)
+    await graph.admit({ sourcePath: w("b1.json", { val: 0.90, k: 1, x: 1, y: 1, z: 1 }), objective: 0.90, metrics: { aux: 10 }, evalSecs: 0.01, producerOperatorId: "g1", elapsedSecs: 1 });
+    await graph.admit({ sourcePath: w("b2.json", { val: 0.88, k: 2, x: 2, y: 2, z: 2 }), objective: 0.88, metrics: { aux: 10 }, evalSecs: 0.01, producerOperatorId: "g1", elapsedSecs: 2 });
+    await graph.admit({ sourcePath: w("b3.json", { val: 0.85, k: 3, x: 3, y: 3, z: 3 }), objective: 0.85, metrics: { aux: 10 }, evalSecs: 0.01, producerOperatorId: "g1", elapsedSecs: 3 });
+    await graph.admit({ sourcePath: w("b4.json", { val: 0.82, k: 4, x: 4, y: 4, z: 4 }), objective: 0.82, metrics: { aux: 2 }, evalSecs: 0.01, producerOperatorId: "g2", elapsedSecs: 4 });
+
+    // 新冷启 0.86 (aux=10) 入池，按规则应淘汰非锚点的 b3 (0.85)，而不是保护中的 b4 (0.82, aux=2)
+    const a5 = await graph.admit({ sourcePath: w("b5.json", { val: 0.86, k: 5, x: 5, y: 5, z: 5 }), objective: 0.86, metrics: { aux: 10 }, evalSecs: 0.01, producerOperatorId: "g1", elapsedSecs: 5 });
+    expect(a5.isNewMacroBasin).toBe(true);
+    const objs = graph.getRankedBasinReps().map((r) => r.best.objective);
+    expect(objs).toContain(0.82);
+    expect(objs).not.toContain(0.85);
+
+    // 投递 1 个进 Frontier 的候选：ref_v1 抛光 1 次后不再重复派发给 ref_v1，但新上线 ref_v2 立刻可对其重抛！
+    const f = await graph.admit({ sourcePath: w("f1.json", { val: 0.40, k: 99, x: 99, y: 99, z: 99 }), objective: 0.40, metrics: { aux: 1 }, evalSecs: 0.01, producerOperatorId: "g2", elapsedSecs: 6 });
+    expect(f.placedInFrontier).toBe(true);
+    expect(graph.pickFrontierCandidate("ref_v1")?.solution.id).toBe(f.record!.id);
+    expect(graph.pickFrontierCandidate("ref_v1")).toBeNull();
+    expect(graph.pickFrontierCandidate("ref_v2")?.solution.id).toBe(f.record!.id);
+  });
+});
