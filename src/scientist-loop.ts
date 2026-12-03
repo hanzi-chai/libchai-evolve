@@ -462,9 +462,9 @@ export async function runSession(opts: RunSessionOptions): Promise<{
   const loopAbort = new AbortController();
   const hardDeadlineTimer = setTimeout(() => loopAbort.abort(), Math.max(1000, deadlineAtMs - Date.now()));
 
-  // 阶段 0：Scout 侦察与初始正交工单规划
+  // 阶段 0：Scout 侦察与初始正交工单规划（由主 Agent / chiefAgent 负责全局侦察与顶层架构设计）
   if (!sciState.scoutCompleted && Date.now() < deadlineAtMs - 30_000) {
-    log(`\n[阶段 0 · Scout] 调用 ${specAgent.name} 侦察问题结构与硬件能力...`);
+    log(`\n[阶段 0 · Scout] 调用主 Agent ${chiefAgent.name} 侦察问题结构与硬件能力...`);
     const scoutRes = await invokeAgent<{
       insights_summary: string;
       diagnose_tool_path: string;
@@ -476,7 +476,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
         priority: "high" | "medium" | "low";
       }>;
     }>({
-      backend: specAgent.backend,
+      backend: chiefAgent.backend,
       prompt: buildScoutPrompt({
         problem,
         env,
@@ -487,7 +487,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
       schema: SCOUT_SCHEMA,
       cwd: opts.repoRoot,
       workDir: path.join(runDir, "agent_logs", "scout"),
-      timeoutSecs: Math.min(600, Math.max(90, opts.wallBudgetSecs * 0.25)),
+      timeoutSecs: Math.min(900, Math.max(120, opts.wallBudgetSecs * 0.25)),
       signal: loopAbort.signal,
     });
 
@@ -555,7 +555,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
         schema: SPECIALIST_SCHEMA,
         cwd: opts.repoRoot,
         workDir: path.join(runDir, "agent_logs", ticket.id),
-        timeoutSecs: Math.min(720, Math.max(90, remSecs * 0.45)),
+        timeoutSecs: Math.min(900, Math.max(120, remSecs * 0.45)),
         signal: loopAbort.signal,
       });
 
@@ -565,7 +565,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
 
       if (res.ok && res.data) {
         ticket.summary = res.data.summary;
-        if (res.data.insights_appendix?.trim()) {
+        if (typeof res.data.insights_appendix === "string" && res.data.insights_appendix.trim()) {
           const notesPath = path.join(runDir, "knowledge", "insights.md");
           fs.appendFileSync(
             notesPath,
@@ -575,7 +575,10 @@ export async function runSession(opts: RunSessionOptions): Promise<{
         }
 
         if (res.data.outcome === "registered_operator") {
-          const targetDir = res.data.operator_dir && fs.existsSync(res.data.operator_dir) ? res.data.operator_dir : opDir;
+          const targetDir =
+            typeof res.data.operator_dir === "string" && fs.existsSync(res.data.operator_dir)
+              ? res.data.operator_dir
+              : opDir;
           // 在 ComputeFabric 预留最小冒烟资源槽，不强停在途任务，平滑完成新算子热注册
           const smokeRes = await fabric.withReservedResources(
             { cpuCores: Math.min(2, capacity.cpuCores), gpuSlots: 0, memoryMB: 256 },

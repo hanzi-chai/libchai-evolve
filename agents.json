@@ -1,17 +1,35 @@
 {
-  "default": "claude",
+  "default": "codex_sol",
   "agents": {
+    "codex_astra": {
+      "kind": "codex",
+      "description": "OpenAI Codex CLI（Astra 主 Agent，用于 Scout 侦察与首席科学家决策）",
+      "command": "codex",
+      "model": "gpt-6.2-astra",
+      "args": ["--approve-for-me"],
+      "timeoutSecs": 1500
+    },
+    "codex_sol": {
+      "kind": "codex",
+      "description": "OpenAI Codex CLI（Sol 子 Agent，用于并发 Specialist 算子研发）",
+      "command": "codex",
+      "model": "gpt-6.2-sol",
+      "args": ["--approve-for-me"],
+      "timeoutSecs": 1500
+    },
+    "codex": {
+      "kind": "codex",
+      "description": "OpenAI Codex CLI 默认别名（gpt-6.2-sol）",
+      "command": "codex",
+      "model": "gpt-6.2-sol",
+      "args": ["--approve-for-me"],
+      "timeoutSecs": 1500
+    },
     "claude": {
       "kind": "claude",
       "description": "Claude Code CLI 后端",
       "command": "claude",
-      "timeoutSecs": 900
-    },
-    "codex": {
-      "kind": "codex",
-      "description": "OpenAI Codex CLI 后端",
-      "command": "codex",
-      "timeoutSecs": 900
+      "timeoutSecs": 1500
     }
   }
 }

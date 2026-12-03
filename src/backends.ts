@@ -93,6 +93,34 @@ export interface AgentInvocationResult<T> {
   error?: string;
 }
 
+/** 将任意 JSON Schema 规范化为 OpenAI Structured Outputs（codex --output-schema）要求的严格子集 */
+function normalizeStrictJsonSchema(node: unknown): unknown {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(normalizeStrictJsonSchema);
+  const obj = { ...(node as Record<string, unknown>) };
+  if (obj.type === "object" && obj.properties && typeof obj.properties === "object") {
+    const origRequired = new Set(Array.isArray(obj.required) ? (obj.required as string[]) : []);
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
+      const normalized = normalizeStrictJsonSchema(v);
+      if (!origRequired.has(k) && normalized && typeof normalized === "object" && !Array.isArray(normalized)) {
+        const propObj = { ...(normalized as Record<string, unknown>) };
+        if (typeof propObj.type === "string") {
+          propObj.type = [propObj.type, "null"];
+        }
+        props[k] = propObj;
+      } else {
+        props[k] = normalized;
+      }
+    }
+    obj.properties = props;
+    obj.required = Object.keys(props);
+    obj.additionalProperties = false;
+  }
+  if (obj.items) obj.items = normalizeStrictJsonSchema(obj.items);
+  return obj;
+}
+
 /** 调用指定外部 Coding Agent 执行一次结构化研发任务 */
 export async function invokeAgent<T>(opts: {
   backend: AgentBackendConfig;
@@ -107,7 +135,10 @@ export async function invokeAgent<T>(opts: {
   const schemaPath = path.join(opts.workDir, "output_schema.json");
   const promptPath = path.join(opts.workDir, "prompt.md");
   const lastMsgPath = path.join(opts.workDir, "last_message.json");
-  fs.writeFileSync(schemaPath, JSON.stringify(opts.schema, null, 2), "utf-8");
+  const stdoutLogPath = path.join(opts.workDir, "stdout.log");
+  const stderrLogPath = path.join(opts.workDir, "stderr.log");
+  const effectiveSchema = opts.backend.kind === "codex" ? normalizeStrictJsonSchema(opts.schema) : opts.schema;
+  fs.writeFileSync(schemaPath, JSON.stringify(effectiveSchema, null, 2), "utf-8");
   fs.writeFileSync(promptPath, opts.prompt, "utf-8");
 
   let cmd: string[];
@@ -128,16 +159,20 @@ export async function invokeAgent<T>(opts: {
       ...(opts.backend.args ?? []),
     ];
   } else if (opts.backend.kind === "codex") {
+    const extraArgs = opts.backend.args && opts.backend.args.length > 0 ? opts.backend.args : ["--approve-for-me"];
     cmd = [
       opts.backend.command,
       "exec",
-      "--full-auto",
+      "--ephemeral",
+      "--skip-git-repo-check",
+      "-C",
+      opts.cwd,
       "--output-schema",
       schemaPath,
       "-o",
       lastMsgPath,
       ...(opts.backend.model ? ["-m", opts.backend.model] : []),
-      ...(opts.backend.args ?? []),
+      ...extraArgs,
       "-",
     ];
     stdinText = opts.prompt;
@@ -155,6 +190,9 @@ export async function invokeAgent<T>(opts: {
     signal: opts.signal,
     maxCaptureBytes: 512 * 1024,
   });
+
+  fs.writeFileSync(stdoutLogPath, proc.stdout, "utf-8");
+  fs.writeFileSync(stderrLogPath, proc.stderr, "utf-8");
 
   const rawText =
     opts.backend.kind === "codex" && fs.existsSync(lastMsgPath)
