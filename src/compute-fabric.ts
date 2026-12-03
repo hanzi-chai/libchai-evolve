@@ -146,6 +146,9 @@ export class ComputeFabric {
   private abortController = new AbortController();
   private loopPromise: Promise<void> | null = null;
   private wakeResolver: (() => void) | null = null;
+  /** 高优先级资源预留等待队列（防止满核时 scheduleLoop 饿死新算子冒烟热注册） */
+  private pendingReservations = 0;
+  private readonly reservationWaiters: Array<() => void> = [];
 
   constructor(opts: {
     problem: LoadedProblem;
@@ -202,21 +205,35 @@ export class ComputeFabric {
     };
   }
 
-  /** 为高优先级操作（如新算子冒烟或交互式探测）查询并预留资源，不强制打断在途任务 */
+  /** 为高优先级操作（如新算子冒烟或交互式探测）优先预留资源，暂停常规派发防饥饿 */
   async withReservedResources<T>(req: ResourceVector, fn: () => Promise<T>): Promise<T> {
-    while (
-      this.used.cpuCores + req.cpuCores > this.capacity.cpuCores ||
-      this.used.gpuSlots + req.gpuSlots > this.capacity.gpuSlots ||
-      this.used.memoryMB + req.memoryMB > this.capacity.memoryMB
-    ) {
-      if (Date.now() >= this.deadlineAtMs) break;
-      await new Promise<void>((r) => setTimeout(r, 150));
+    this.pendingReservations += 1;
+    let reserved = false;
+    try {
+      while (
+        this.used.cpuCores + req.cpuCores > this.capacity.cpuCores ||
+        this.used.gpuSlots + req.gpuSlots > this.capacity.gpuSlots ||
+        this.used.memoryMB + req.memoryMB > this.capacity.memoryMB
+      ) {
+        if (Date.now() >= this.deadlineAtMs) break;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 250);
+          this.reservationWaiters.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      this.reserve(req);
+      reserved = true;
+    } finally {
+      this.pendingReservations = Math.max(0, this.pendingReservations - 1);
+      if (this.pendingReservations === 0) this.wake();
     }
-    this.reserve(req);
     try {
       return await fn();
     } finally {
-      this.release(req);
+      if (reserved) this.release(req);
       this.wake();
     }
   }
@@ -231,6 +248,11 @@ export class ComputeFabric {
     this.used.cpuCores = Math.max(0, this.used.cpuCores - r.cpuCores);
     this.used.gpuSlots = Math.max(0, this.used.gpuSlots - r.gpuSlots);
     this.used.memoryMB = Math.max(0, this.used.memoryMB - r.memoryMB);
+    // 优先唤醒正在等待高优先级预留的冒烟/热注册协程
+    while (this.reservationWaiters.length > 0) {
+      const fn = this.reservationWaiters.shift();
+      fn?.();
+    }
   }
 
   private wake(): void {
@@ -488,6 +510,12 @@ export class ComputeFabric {
     while (this.running) {
       const remainingSecs = (this.deadlineAtMs - Date.now()) / 1000;
       if (remainingSecs <= 2.0) break;
+
+      // 有高优先级冒烟/热注册在等核时，暂停派发新的低优先级后台任务，确保在途任务一结束立刻让核
+      if (this.pendingReservations > 0) {
+        await this.waitForEvent(250);
+        continue;
+      }
 
       const avail = this.getAvailableResources();
       if (avail.cpuCores <= 0) {

@@ -356,6 +356,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
         if (!ent.isDirectory()) continue;
         const opDir = path.join(dir, ent.name);
         if (!fs.existsSync(path.join(opDir, "manifest.json"))) continue;
+        const rankedReps = basinGraph.getRankedBasinReps();
         const res = await validateAndRegisterOperator({
           opDir,
           problem,
@@ -364,10 +365,16 @@ export async function runSession(opts: RunSessionOptions): Promise<{
           totalWallBudgetSecs: opts.wallBudgetSecs,
           remainingWallSecs: Math.max(10, (deadlineAtMs - Date.now()) / 1000),
           capacity,
-          initPath: basinGraph.getBestSolution()?.filePath,
+          initPath: rankedReps[0]?.best.filePath,
+          initMatePath: rankedReps[1]?.best.filePath,
           poolDir: basinGraph.activePoolDir,
         });
-        if (res.ok && res.operator) fabric.registerOperator(res.operator);
+        if (res.ok && res.operator) {
+          fabric.registerOperator(res.operator);
+          log(`  [续跑挂载] ${res.operator.manifest.id} (${res.operator.manifest.role}, t0=${res.operator.baseBudgetSecs}s)`);
+        } else {
+          log(`  [续跑跳过] ${ent.name} 冒烟未通过：${res.error}`);
+        }
       }
     }
   }
@@ -523,6 +530,30 @@ export async function runSession(opts: RunSessionOptions): Promise<{
   let chiefRunning = false;
   let ticketsCompletedSinceChief = 0;
 
+  // 断点续跑时安全收敛上次中断时处于 active 状态的工单：已注册算子的标为 completed，未完成的回退 pending
+  if (opts.resumeDir) {
+    const mountedIds = new Set(fabric.getOperators().map((o) => o.manifest.id));
+    let recovered = 0;
+    for (const t of sciState.tickets) {
+      if (t.status !== "active") continue;
+      const numStr = t.id.replace(/^t_/, "");
+      const candidateOpId = `op_${numStr}_${t.role}`;
+      if (mountedIds.has(candidateOpId)) {
+        t.status = "completed";
+        t.producedOperatorId = candidateOpId;
+        t.completedAtMs = Date.now();
+        recovered += 1;
+      } else {
+        t.status = "pending";
+      }
+    }
+    if (recovered > 0) {
+      ticketsCompletedSinceChief += recovered;
+      saveSci();
+      log(`[续跑恢复] 已自动接管并挂载 ${recovered} 张已完成工单对应算子`);
+    }
+  }
+
   const launchSpecialist = (ticket: ResearchTicket) => {
     ticket.status = "active";
     sciState.operatorSeq += 1;
@@ -579,6 +610,7 @@ export async function runSession(opts: RunSessionOptions): Promise<{
             typeof res.data.operator_dir === "string" && fs.existsSync(res.data.operator_dir)
               ? res.data.operator_dir
               : opDir;
+          const rankedNow = basinGraph.getRankedBasinReps();
           // 在 ComputeFabric 预留最小冒烟资源槽，不强停在途任务，平滑完成新算子热注册
           const smokeRes = await fabric.withReservedResources(
             { cpuCores: Math.min(2, capacity.cpuCores), gpuSlots: 0, memoryMB: 256 },
@@ -591,7 +623,8 @@ export async function runSession(opts: RunSessionOptions): Promise<{
                 totalWallBudgetSecs: opts.wallBudgetSecs,
                 remainingWallSecs: Math.max(10, (deadlineAtMs - Date.now()) / 1000),
                 capacity,
-                initPath: basinGraph.getBestSolution()?.filePath,
+                initPath: rankedNow[0]?.best.filePath,
+                initMatePath: rankedNow[1]?.best.filePath,
                 poolDir: basinGraph.activePoolDir,
                 signal: loopAbort.signal,
               }),

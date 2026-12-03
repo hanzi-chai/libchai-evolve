@@ -485,11 +485,23 @@ export class BasinGraph {
   /** 查询单个 (目标解集合, 算子) 的未枯竭采样权重 ∈ [0, 1]（0 表示已精确证毕枯竭） */
   getEligibilityWeight(role: "refiner" | "recombiner", solutionIds: string[], operatorId: string, scope = "default"): number {
     const key = BasinGraph.makeCertKey(role, solutionIds, operatorId, scope);
-    const cert = this.state.certificates[key];
-    if (!cert) return 1.0;
-    if (cert.exhausted) return 0.0;
-    // 随停滞次数按 2^-k 指数衰减，连续 4 次停滞降至 0.0625
-    return 0.5 ** cert.stagnationCount;
+    const direct = this.state.certificates[key];
+    if (direct) {
+      return direct.exhausted ? 0.0 : 0.5 ** direct.stagnationCount;
+    }
+    // 兼容算子写入自定义 certificate_scope（如 exact_k32）：查询默认作用域时聚合该算子对该解集合的全部证书
+    if (scope === "default") {
+      const idPart = role === "recombiner" ? [...solutionIds].sort().join("|") : solutionIds[0]!;
+      const prefix = `${role}:${idPart}:${operatorId}:`;
+      let minWeight = 1.0;
+      for (const [k, cert] of Object.entries(this.state.certificates)) {
+        if (!k.startsWith(prefix)) continue;
+        if (cert.exhausted) return 0.0;
+        minWeight = Math.min(minWeight, 0.5 ** cert.stagnationCount);
+      }
+      return minWeight;
+    }
+    return 1.0;
   }
 
   /** 弹出一个待抛光的 Frontier 条目（供快速 refiner 抛光检验新拓扑潜力） */
