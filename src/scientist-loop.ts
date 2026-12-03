@@ -194,10 +194,15 @@ async function importFromHistoricalRuns(opts: {
     }
   }
 
+  const notesPaths = opts.importDirs
+    .map((d) => path.join(path.resolve(d), "knowledge", "insights.md"))
+    .filter((p) => fs.existsSync(p));
   const summary =
     importedSolutions > 0 || importedOperators > 0
       ? `- 从 ${opts.importDirs.length} 个历史运行客观导入并经官方验算入池解 **${importedSolutions}** 个（当前最优=${formatObjective(opts.basinGraph.getBestObjective())}）\n` +
-        `- 导入并通过协议冒烟校验的异构算子 **${importedOperators}** 个：${opNames.join("、") || "无"}`
+        `- 导入并通过协议冒烟校验的异构算子 **${importedOperators}** 个：${opNames.join("、") || "无"}\n` +
+        `- 历史运行目录（可只读参考其历史最优解、诊断报告与 \`knowledge/insights.md\`）：${opts.importDirs.map((d) => `\`${path.resolve(d)}\``).join("、")}` +
+        (notesPaths.length > 0 ? `\n- 历史科学笔记：${notesPaths.map((p) => `\`${p}\``).join("、")}` : "")
       : "";
   return { importedSolutions, importedOperators, summary };
 }
