@@ -1,0 +1,17 @@
+{
+  "default": "claude",
+  "agents": {
+    "claude": {
+      "kind": "claude",
+      "description": "Claude Code CLI 后端",
+      "command": "claude",
+      "timeoutSecs": 900
+    },
+    "codex": {
+      "kind": "codex",
+      "description": "OpenAI Codex CLI 后端",
+      "command": "codex",
+      "timeoutSecs": 900
+    }
+  }
+}
