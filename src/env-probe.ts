@@ -12,16 +12,22 @@ import { runProcessGroup } from "./utils.ts";
 
 const SOLVER_BINARIES = ["highs", "scip", "z3", "clingo", "cadical", "kissat", "glpsol", "cbc", "gurobi_cl"];
 const PYTHON_PACKAGES = [
+  "gurobipy",
   "ortools",
   "pysat",
+  "highspy",
+  "pyscipopt",
+  "cvxpy",
+  "clarabel",
+  "scs",
+  "z3",
+  "clingo",
   "mlx",
   "torch",
+  "rustworkx",
+  "igraph",
   "scipy",
   "numpy",
-  "cvxpy",
-  "highspy",
-  "z3",
-  "networkx",
 ];
 
 function findExecutable(name: string, extraCandidates: string[] = []): string | null {
@@ -87,11 +93,35 @@ async function probePythonAndGpu(
     };
   }
 
-  // 在单次受控子进程中同时探测版本、各科学计算/求解器包，并实跑微型 GPU 算子验真
+  // 在单次受控子进程中同时探测版本、各科学计算/求解器包、商业许可无限制验真及微型 GPU 算子验真
   const probeScript = `
 import importlib.util, json, sys
 pkgs = ${JSON.stringify(PYTHON_PACKAGES)}
 found = {p: (importlib.util.find_spec(p) is not None) for p in pkgs}
+licenses = {}
+if found.get("gurobipy"):
+    try:
+        import gurobipy as gp
+        with gp.Env(empty=True) as env:
+            env.setParam("OutputFlag", 0)
+            env.start()
+            with gp.Model(env=env) as m:
+                # 用 2500 个变量验真（超过免费受限许可 2000 变量上限）以区分无限制学术/商业许可与受限版
+                xs = m.addVars(2500, lb=0.0, ub=1.0)
+                m.setObjective(gp.quicksum(xs[i] for i in range(2500)), gp.GRB.MINIMIZE)
+                m.optimize()
+                ver = ".".join(str(v) for v in gp.gurobi.version())
+                if m.Status == gp.GRB.OPTIMAL:
+                    licenses["gurobipy"] = f"unrestricted (v{ver})"
+                else:
+                    licenses["gurobipy"] = f"status={m.Status} (v{ver})"
+    except Exception as e:
+        msg = str(e)
+        if "size-limited" in msg.lower() or "too large" in msg.lower():
+            licenses["gurobipy"] = "size-limited (<=2000 vars)"
+        else:
+            licenses["gurobipy"] = f"unavailable ({type(e).__name__}: {msg[:100]})"
+            found["gurobipy"] = False
 gpu = {"available": False, "backend": "none", "slots": 0, "detail": "无可用 GPU 后端"}
 if found.get("mlx"):
     try:
@@ -116,13 +146,13 @@ if not gpu["available"] and found.get("torch"):
                 gpu = {"available": True, "backend": "metal", "slots": 1, "provider": "torch-mps", "detail": "Apple MPS"}
     except Exception as e:
         gpu["detail"] = f"torch GPU 不可用: {type(e).__name__}: {e}"
-print(json.dumps({"version": sys.version.split()[0], "packages": found, "gpu": gpu}))
+print(json.dumps({"version": sys.version.split()[0], "packages": found, "licenses": licenses, "gpu": gpu}))
 `;
 
   const res = await runProcessGroup({
     cmd: [pyInfo.path, "-c", probeScript],
     cwd: repoRoot,
-    timeoutSecs: 12,
+    timeoutSecs: 20,
     capThreads: 1,
   });
 
@@ -133,6 +163,7 @@ print(json.dumps({"version": sys.version.split()[0], "packages": found, "gpu": g
       const parsed = JSON.parse(last) as {
         version: string;
         packages: Record<string, boolean>;
+        licenses?: Record<string, string>;
         gpu: GpuCapability;
       };
       return {
@@ -142,6 +173,7 @@ print(json.dumps({"version": sys.version.split()[0], "packages": found, "gpu": g
           version: parsed.version,
           isVenv: pyInfo.isVenv,
           packages: parsed.packages,
+          licenses: parsed.licenses,
         },
         gpu: parsed.gpu,
       };
@@ -218,12 +250,17 @@ export function summarizeCapabilities(env: EnvCapabilities): string {
     .filter(([, v]) => v.available)
     .map(([k]) => k);
 
+  const licSummary = Object.entries(env.python.licenses ?? {})
+    .map(([k, v]) => `${k}: ${v}`)
+    .join(" | ");
+
   const lines = [
     `- CPU：${env.cpuModel}（${env.cpuCores} 核，${env.arch}）| 内存：${env.totalMemoryMB} MB`,
     `- GPU：${env.gpu.available ? `可用（${env.gpu.backend} / ${env.gpu.provider}，${env.gpu.slots} 槽位，${env.gpu.detail ?? ""}）` : `不可用（${env.gpu.detail ?? "无"}）`}`,
     `- 本地编译器：${compilers.length > 0 ? compilers.join(", ") : "无"}`,
     `- Python：${env.python.available ? `${env.python.executable}（v${env.python.version ?? "?"}，${env.python.isVenv ? "venv" : "系统"}）` : "无"}`,
     `- 已安装 Python 求解/张量库：${pyPkgs.length > 0 ? pyPkgs.join(", ") : "无"}`,
+    ...(licSummary ? [`- 商业/学术求解器许可实测：${licSummary}`] : []),
     `- 独立外部求解器二进制：${extSolvers.length > 0 ? extSolvers.join(", ") : "无"}`,
   ];
   return lines.join("\n");

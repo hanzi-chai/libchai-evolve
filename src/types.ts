@@ -86,6 +86,8 @@ export interface PythonCapability {
   version?: string;
   isVenv: boolean;
   packages: Record<string, boolean>;
+  /** 可选：商业/学术求解器许可实测状态（如 gurobipy: unrestricted / size-limited） */
+  licenses?: Record<string, string>;
 }
 
 /** t=0 宿主机硬件与外部数学求解工具链的客观探测清单 */
