@@ -141,6 +141,9 @@ describe("3. 多维资源向量装箱零过载", () => {
     improvements: 0,
     records: 0,
     newMacroBasins: 0,
+    downstreamRecords: 0,
+    downstreamMacroBasins: 0,
+    downstreamImprovements: 0,
     certificatesIssued: 0,
     totalCpuSecs: 0,
     totalGpuSecs: 0,
@@ -226,6 +229,9 @@ describe("4. BasinGraph 证书枯竭与未枯竭鲜度 Φ 闭环", () => {
       improvements: 0,
       records: 0,
       newMacroBasins: 0,
+      downstreamRecords: 0,
+      downstreamMacroBasins: 0,
+      downstreamImprovements: 0,
       certificatesIssued: 0,
       totalCpuSecs: 0,
       totalGpuSecs: 0,
@@ -426,6 +432,115 @@ printf '{"certificate":"proven_infeasible","certificate_scope":"exact_sub"}\\n' 
     const tel = fabric.getTelemetry();
     expect(tel.bestObjective).not.toBeNull();
     expect(tel.macroBasinCount).toBeGreaterThanOrEqual(1);
+    expect(tel.exhaustedCertificates).toBeGreaterThanOrEqual(1);
+    expect(tel.ownedBasinsByOrigin["mock_gen"]).toBeGreaterThanOrEqual(1);
+  });
+
+  test("上游造盆器获得显式下游归因计数与占盆统计，精确发证器跳过 Frontier 直达已收敛盆地", async () => {
+    const tmp = makeTempDir("downstream");
+    const prob = makeSyntheticFloatMaxProblem(tmp);
+    const fakeEnv: EnvCapabilities = {
+      probedAt: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      cpuModel: "test",
+      cpuCores: 4,
+      totalMemoryMB: 8192,
+      freeMemoryMB: 4096,
+      gpu: { available: false, backend: "none", slots: 0 },
+      compilers: {},
+      python: { available: false, isVenv: false, packages: {} },
+      solvers: {},
+    };
+
+    const graph = new BasinGraph({ problem: prob, dir: path.join(tmp, "basins"), maxMacroBasins: 4 });
+    const writeSol = (name: string, payload: Record<string, unknown>) => {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, JSON.stringify(payload, null, 2));
+      return p;
+    };
+
+    // 先填满 4 个高分宏观盆地（0.80..0.84）校准自适应阈值，再让新上游 gen_new 产出 1 个低分远距离解（0.40）进入 Frontier
+    await graph.admit({ sourcePath: writeSol("b1.json", { val: 0.80, a: 1, b: 1, c: 1, d: 1 }), objective: 0.80, evalSecs: 0.01, producerOperatorId: "gen_old", originOperatorId: "gen_old", elapsedSecs: 1 });
+    await graph.admit({ sourcePath: writeSol("b2.json", { val: 0.82, a: 2, b: 2, c: 2, d: 2 }), objective: 0.82, evalSecs: 0.01, producerOperatorId: "gen_old", originOperatorId: "gen_old", elapsedSecs: 2 });
+    await graph.admit({ sourcePath: writeSol("b3.json", { val: 0.83, a: 3, b: 3, c: 3, d: 3 }), objective: 0.83, evalSecs: 0.01, producerOperatorId: "gen_old", originOperatorId: "gen_old", elapsedSecs: 3 });
+    await graph.admit({ sourcePath: writeSol("b4.json", { val: 0.84, a: 4, b: 4, c: 4, d: 4 }), objective: 0.84, evalSecs: 0.01, producerOperatorId: "gen_old", originOperatorId: "gen_old", elapsedSecs: 3.5 });
+    const frontAdmit = await graph.admit({ sourcePath: writeSol("f1.json", { val: 0.40, a: 99, b: 99, c: 99, d: 99 }), objective: 0.40, evalSecs: 0.01, producerOperatorId: "gen_new", originOperatorId: "gen_new", elapsedSecs: 4 });
+    expect(frontAdmit.placedInFrontier).toBe(true);
+
+    // 构造 1 个上游造盆器（仅注册占位）、1 个普通抛光 refiner（把传入解提分到 0.95 破纪录）、1 个发证精确 refiner
+    const mkDir = (name: string) => {
+      const d = path.join(tmp, name);
+      fs.mkdirSync(d, { recursive: true });
+      return d;
+    };
+    const genDir = mkDir("gen_new");
+    fs.writeFileSync(path.join(genDir, "manifest.json"), JSON.stringify({
+      id: "gen_new", name: "新造盆器", role: "generator", runtime: "shell",
+      entryCmd: ["sh", "./run.sh"], resources: { minCores: 1, maxCores: 1, gpuSlots: 0 },
+    }));
+    fs.writeFileSync(path.join(genDir, "run.sh"), `#!/bin/sh
+OUT=""; while [ $# -gt 0 ]; do case "$1" in --output) OUT="$2"; shift 2;; *) shift;; esac; done
+printf '{\\n  "val": 0.35,\\n  "a": 88,\\n  "b": 88,\\n  "c": 88,\\n  "d": 88\\n}\\n' > "$OUT"
+`, { mode: 0o755 });
+
+    const heurDir = mkDir("heur_ref");
+    fs.writeFileSync(path.join(heurDir, "manifest.json"), JSON.stringify({
+      id: "heur_ref", name: "快速抛光器", role: "refiner", runtime: "shell",
+      entryCmd: ["sh", "./run.sh"], resources: { minCores: 1, maxCores: 1, gpuSlots: 0 },
+      supports: { init: true },
+    }));
+    fs.writeFileSync(path.join(heurDir, "run.sh"), `#!/bin/sh
+OUT=""; INIT=""; SEED="1"
+while [ $# -gt 0 ]; do case "$1" in --output) OUT="$2"; shift 2;; --init) INIT="$2"; shift 2;; --seed) SEED="$2"; shift 2;; *) shift;; esac; done
+printf '{\\n  "val": 0.95,\\n  "a": 99,\\n  "b": 99,\\n  "c": 99,\\n  "d": %s\\n}\\n' "$SEED" > "$OUT"
+`, { mode: 0o755 });
+
+    const certDir = mkDir("cert_ref");
+    fs.writeFileSync(path.join(certDir, "manifest.json"), JSON.stringify({
+      id: "cert_ref", name: "精确发证器", role: "refiner", runtime: "shell",
+      entryCmd: ["sh", "./run.sh"], resources: { minCores: 1, maxCores: 1, gpuSlots: 0 },
+      supports: { init: true, certificates: true },
+    }));
+    fs.writeFileSync(path.join(certDir, "run.sh"), `#!/bin/sh
+META=""; while [ $# -gt 0 ]; do case "$1" in --meta) META="$2"; shift 2;; *) shift;; esac; done
+printf '{"certificate":"proven_infeasible","certificate_scope":"exact_block"}\\n' > "$META"
+`, { mode: 0o755 });
+
+    const now = Date.now();
+    const fabric = new ComputeFabric({
+      problem: prob,
+      env: fakeEnv,
+      basinGraph: graph,
+      workDir: path.join(tmp, "fabric"),
+      capacity: { cpuCores: 3, gpuSlots: 0, memoryMB: 4096 },
+      startedAtMs: now,
+      deadlineAtMs: now + 6_000,
+      log: () => {},
+    });
+
+    for (const [d, init] of [[genDir, undefined], [heurDir, graph.getBestSolution()?.filePath], [certDir, graph.getBestSolution()?.filePath]] as const) {
+      const reg = await validateAndRegisterOperator({
+        opDir: d, problem: prob, env: fakeEnv, smokeWorkDir: path.join(tmp, "smoke"),
+        totalWallBudgetSecs: 60, remainingWallSecs: 60, capacity: { cpuCores: 3, gpuSlots: 0, memoryMB: 4096 },
+        initPath: init,
+      });
+      expect(reg.ok).toBe(true);
+      fabric.registerOperator(reg.operator!);
+    }
+
+    fabric.start();
+    await new Promise((r) => setTimeout(r, 2500));
+    await fabric.stop(true);
+
+    const tel = fabric.getTelemetry();
+    const genOp = tel.operators.find((o) => o.manifest.id === "gen_new")!;
+    const certOp = tel.operators.find((o) => o.manifest.id === "cert_ref")!;
+    // gen_new 经 heur_ref 抛光 Frontier 破纪录/建盆后，必须获得显式下游归因计数与实际现占盆席位
+    expect(genOp.downstreamRecords + genOp.downstreamMacroBasins + genOp.downstreamImprovements).toBeGreaterThanOrEqual(1);
+    expect(tel.ownedBasinsByOrigin["gen_new"] ?? 0).toBeGreaterThanOrEqual(1);
+    // 精确发证器跳过 Frontier 直接对已收敛宏观盆地签发证书
+    expect(certOp.certificatesIssued).toBeGreaterThanOrEqual(1);
     expect(tel.exhaustedCertificates).toBeGreaterThanOrEqual(1);
   });
 });

@@ -55,6 +55,8 @@ export interface FabricTelemetry {
   macroBasinCount: number;
   frontierCount: number;
   exhaustedCertificates: number;
+  /** 当前活跃宏观盆地中，按源头造盆算子（originOperatorId）统计的实际占盆席位数 */
+  ownedBasinsByOrigin: Record<string, number>;
   activeTasks: ActiveDispatch[];
   operators: RegisteredOperator[];
 }
@@ -283,6 +285,10 @@ export class ComputeFabric {
     const exhaustedCerts = Object.values(state.certificates).filter((c) => c.exhausted).length;
     const gpuActiveNow = [...this.active.values()].some((a) => a.allocated.gpuSlots > 0);
     if (gpuActiveNow) this.gpuLastActiveMs = now;
+    const ownedBasinsByOrigin: Record<string, number> = {};
+    for (const basin of state.macroBasins) {
+      ownedBasinsByOrigin[basin.originOperatorId] = (ownedBasinsByOrigin[basin.originOperatorId] ?? 0) + 1;
+    }
     return {
       updatedAt: new Date(now).toISOString(),
       elapsedSecs: Math.max(0, (now - this.startedAtMs) / 1000),
@@ -298,6 +304,7 @@ export class ComputeFabric {
       macroBasinCount: state.macroBasins.length,
       frontierCount: state.frontier.length,
       exhaustedCertificates: exhaustedCerts,
+      ownedBasinsByOrigin,
       activeTasks: [...this.active.values()],
       operators: this.getOperators(),
     };
@@ -400,8 +407,13 @@ export class ComputeFabric {
       }
 
       if (op.manifest.role === "refiner") {
-        // 优先为刚产出的 Frontier 新宏观构型做一次快速抛光，保障上游造盆器获得公正归因
-        const front = this.basinGraph.pickFrontierCandidate();
+        // 优先让非发证的快速精修算子抛光 Frontier 新拓扑；带精确发证能力（supports.certificates）的精确算子
+        // 优先作用于已收敛的宏观盆地（仅在无其他活跃普通精修器时兜底抛光 Frontier），避免空耗精确求解器预算
+        const hasHeuristicRefiner = activeOps.some(
+          (o) => !o.retired && o.manifest.role === "refiner" && !o.manifest.supports?.certificates,
+        );
+        const allowFrontierPolish = !op.manifest.supports?.certificates || !hasHeuristicRefiner;
+        const front = allowFrontierPolish ? this.basinGraph.pickFrontierCandidate() : null;
         if (front) {
           return {
             op,
@@ -638,7 +650,7 @@ export class ComputeFabric {
             reward = 0.15;
           }
 
-          // 若抛光 Frontier 成功入主池，移除旧 Frontier 并向源头造盆算子执行下游流水线联合归因！
+          // 若抛光 Frontier 成功入主池，移除旧 Frontier 并向源头造盆算子执行下游流水线联合归因（含显式整数计数）！
           if (cand.frontierSolutionId && admit.admitted) {
             this.basinGraph.removeFrontierBySolutionId(cand.frontierSolutionId);
           }
@@ -650,6 +662,14 @@ export class ComputeFabric {
             const originOp = this.operators.get(cand.originOperatorId);
             if (originOp) {
               originOp.discountedReward += 0.5 * reward;
+              if (admit.isNewRecord) {
+                originOp.downstreamRecords += 1;
+                originOp.downstreamImprovements += 1;
+              } else if (admit.isNewMacroBasin) {
+                originOp.downstreamMacroBasins += 1;
+              } else if (admit.strictlyImprovedBasin) {
+                originOp.downstreamImprovements += 1;
+              }
             }
           }
 

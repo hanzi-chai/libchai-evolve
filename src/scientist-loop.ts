@@ -257,8 +257,8 @@ export function writeRunReport(opts: {
     "",
     "## ComputeFabric 异构算子贡献与资源归因榜",
     "",
-    "| 算子 ID | 名称 | 角色 | 资源 | 状态 | 阶梯(t0×2^k) | 运行(有效) | 破纪录/新盆/严改/证书 | 最优 | 折扣回报率 | CPU/GPU 耗时 |",
-    "| --- | --- | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: |",
+    "| 算子 ID | 名称 | 角色 | 资源 | 状态 | 阶梯(t0×2^k) | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 最优 | 折扣回报率 | CPU/GPU 耗时 |",
+    "| --- | --- | --- | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |",
   );
   const sortedOps = [...opts.telemetry.operators].sort((a, b) => {
     const ra = a.discountedCost > 0 ? a.discountedReward / a.discountedCost : 0;
@@ -268,8 +268,10 @@ export function writeRunReport(opts: {
   for (const op of sortedOps) {
     const rate = op.discountedCost > 0 ? (op.discountedReward / op.discountedCost).toExponential(2) : "0";
     const curBudget = op.baseBudgetSecs * 2 ** op.budgetLevel;
+    const owned = opts.telemetry.ownedBasinsByOrigin[op.manifest.id] ?? 0;
+    const ds = `${op.downstreamRecords ?? 0}/${op.downstreamMacroBasins ?? 0}/${op.downstreamImprovements ?? 0}`;
     lines.push(
-      `| \`${op.manifest.id}\` | ${op.manifest.name} | \`${op.manifest.role}\` | ${op.manifest.resources.minCores}-${op.manifest.resources.maxCores}c/${op.manifest.resources.gpuSlots}g | ${op.retired ? "淘汰" : "活跃"} | ${op.baseBudgetSecs.toFixed(0)}s×2^${op.budgetLevel} (${curBudget.toFixed(0)}s) | ${op.runs}(${op.validRuns}) | ${op.records}/${op.newMacroBasins}/${op.improvements}/${op.certificatesIssued} | ${formatObjective(op.bestObjective)} | ${rate} | ${op.totalCpuSecs.toFixed(0)}s/${op.totalGpuSecs.toFixed(0)}s |`,
+      `| \`${op.manifest.id}\` | ${op.manifest.name} | \`${op.manifest.role}\` | ${op.manifest.resources.minCores}-${op.manifest.resources.maxCores}c/${op.manifest.resources.gpuSlots}g | ${op.retired ? "淘汰" : "活跃"} | ${op.baseBudgetSecs.toFixed(0)}s×2^${op.budgetLevel} (${curBudget.toFixed(0)}s) | ${op.runs}(${op.validRuns}) | ${op.records}/${op.newMacroBasins}/${op.improvements}/${op.certificatesIssued} | ${ds} (现占${owned}盆) | ${formatObjective(op.bestObjective)} | ${rate} | ${op.totalCpuSecs.toFixed(0)}s/${op.totalGpuSecs.toFixed(0)}s |`,
     );
   }
 

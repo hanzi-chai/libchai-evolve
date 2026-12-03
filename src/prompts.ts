@@ -198,8 +198,11 @@ ${OPERATOR_PROTOCOL_SPEC}
 
 ## 科学研发纪律
 1. **先快证、后工程化**：鼓励先用 5～15 秒交互式小实验验证核心假说（例如测试外部求解器子问题收敛速度、GPU 松弛或新搜索机制是否真有增益）。若实验清晰证伪该假说，**诚实返回 \`outcome: "falsified"\` 并将客观证据写进 \`insights_appendix\`**，绝不强行凑合提交无效算子！
-2. **充分压榨目标硬件**：若 \`targetHardware\` 为 \`cpu\` 或 \`external_solver\`，合理使用多线程并发与精确数学建模；若为 \`gpu\`，充分向量化/批处理发挥 GPU 并发优势并设置合理的 \`resources.gpuSlots = 1\`。
-3. **交付前必须端到端自测**：亲自运行构建命令、按统一 CLI 跑一次短时测试并用 \`bun src/cli.ts score ${opts.problem.name} <out>\` 验证产出解 100% 合法，确认退出干净、无硬编码临时路径后返回 \`outcome: "registered_operator"\`。`;
+2. **精确求解与发证类算子的双轨验收标准**：对于使用外部数学求解器或精确算法并声明 \`supports.certificates = true\` 的 \`refiner\` / \`recombiner\`，满足以下**任一条件**即具注册价值：
+   - （提分轨）在留出亲本与等算力对照中实现严格改进；或
+   - （发证剪枝轨）能在单次合理预算内对一个非平凡、数学边界清晰的子空间/邻域稳定完成求解，经独立核验零误判后准确返回 \`"certificate": "proven_infeasible"\` 与 \`"certificate_scope"\`（这类算子在 ComputeFabric 扫遍活跃盆地发证后会自动停派、零额外算力浪费，并把精确枯竭信号喂给鲜度 Φ）。仅当其在预算内既无法提分、也大多超时未证毕（无法稳定发证）时，才应判为 \`falsified\`。
+3. **充分压榨目标硬件**：若 \`targetHardware\` 为 \`cpu\` 或 \`external_solver\`，合理使用多线程并发与精确数学建模；若为 \`gpu\`，充分向量化/批处理发挥 GPU 并发优势并设置合理的 \`resources.gpuSlots = 1\`。
+4. **交付前必须端到端自测**：亲自运行构建命令、按统一 CLI 跑一次短时测试并用 \`bun src/cli.ts score ${opts.problem.name} <out>\` 验证产出解 100% 合法（或纯发证算子写出合法 \`--meta\` 证书），确认退出干净、无硬编码临时路径后返回 \`outcome: "registered_operator"\`。`;
 }
 
 export function buildChiefScientistPrompt(opts: {
@@ -213,7 +216,9 @@ export function buildChiefScientistPrompt(opts: {
   const opRows = opts.telemetry.operators
     .map((o) => {
       const rate = o.discountedCost > 0 ? (o.discountedReward / o.discountedCost).toExponential(2) : "0";
-      return `| \`${o.manifest.id}\` | ${o.manifest.name} | \`${o.manifest.role}\` | ${o.manifest.resources.minCores}-${o.manifest.resources.maxCores}c/${o.manifest.resources.gpuSlots}g | ${o.retired ? "已淘汰" : "活跃"} | ${o.runs}(${o.validRuns}) | ${o.records}/${o.newMacroBasins}/${o.improvements}/${o.certificatesIssued} | ${formatObjective(o.bestObjective)} | ${rate} | ${o.totalCpuSecs.toFixed(0)}s/${o.totalGpuSecs.toFixed(0)}s |`;
+      const owned = opts.telemetry.ownedBasinsByOrigin[o.manifest.id] ?? 0;
+      const ds = `${o.downstreamRecords ?? 0}/${o.downstreamMacroBasins ?? 0}/${o.downstreamImprovements ?? 0}`;
+      return `| \`${o.manifest.id}\` | ${o.manifest.name} | \`${o.manifest.role}\` | ${o.manifest.resources.minCores}-${o.manifest.resources.maxCores}c/${o.manifest.resources.gpuSlots}g | ${o.retired ? "已淘汰" : "活跃"} | ${o.runs}(${o.validRuns}) | ${o.records}/${o.newMacroBasins}/${o.improvements}/${o.certificatesIssued} | ${ds} (现占${owned}盆) | ${formatObjective(o.bestObjective)} | ${rate} | ${o.totalCpuSecs.toFixed(0)}s/${o.totalGpuSecs.toFixed(0)}s |`;
     })
     .join("\n");
 
@@ -235,16 +240,18 @@ export function buildChiefScientistPrompt(opts: {
 ${summarizeCapabilities(opts.env)}
 
 ## ComputeFabric 算子算力归因表
-| ID | 名称 | 角色 | 资源 | 状态 | 运行(有效) | 破纪录/新盆/严改/证书 | 最优 | 折扣回报率 | CPU/GPU 耗时 |
-| --- | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: |
-${opRows || "| (暂无算子) | - | - | - | - | - | - | - | - | - |"}
+| ID | 名称 | 角色 | 资源 | 状态 | 运行(有效) | 直接(纪/盆/改/证) | 下游(纪/盆/改)｜现占盆 | 最优 | 折扣回报率 | CPU/GPU 耗时 |
+| --- | --- | --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+${opRows || "| (暂无算子) | - | - | - | - | - | - | - | - | - | - |"}
 
 ## 近期研发工单记录
 ${recentTickets || "（暂无）"}
 
 ## 你的职责
 1. 阅读并更新 \`${opts.runDir}/knowledge/insights.md\`（只写基于实测数据的客观科学结论与反驳记录，保持精炼）。
-2. 审视算力归因表：淘汰长期低效、无有效产出或完全被支配的冗余算子（\`retire_operators\`），避免稀释算力。
+2. 审视算力归因表并淘汰真正冗余低效的算子（\`retire_operators\`）：
+   - 评估上游 \`generator\` / \`recombiner\` 时，**必须结合「下游(纪/盆/改)｜现占盆」与折扣回报率综合判断**，切勿仅因其直接战果为 \`0/0/0/0\` 就误杀正在源头输送高潜力宏观盆地的上游算子；
+   - 评估精确发证算子（\`supports.certificates = true\`）时，应同时计入其「证书」产出——已证毕全部活跃盆地的发证算子会自动停派且不消耗额外算力，仅在出现新盆地或新纪录时自动复检。
 3. 针对真实瓶颈签发 **1～3 张高杠杆新工单（\`new_tickets\`）**：
    - 若 **Φ 极低（当前宏观盆地已被精修/重组算子证毕枯竭）**：优先签发**全新范式的 \`generator\`** 或**跨盆地结构重表述**工单，绝不继续在死盆地原地打转；
    - 若 **存在可用且长期闲置的硬件通道（如 GPU 或外部求解器）**：思考该硬件通道在该问题上的独特正交价值并签发工单；

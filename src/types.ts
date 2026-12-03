@@ -200,6 +200,10 @@ export interface RegisteredOperator {
   improvements: number;
   records: number;
   newMacroBasins: number;
+  /** 下游流水线联合归因：由本算子源头造出的构型经后续算子抛光后达成的破纪录/新盆/严格改进次数 */
+  downstreamRecords: number;
+  downstreamMacroBasins: number;
+  downstreamImprovements: number;
   certificatesIssued: number;
   totalCpuSecs: number;
   totalGpuSecs: number;
