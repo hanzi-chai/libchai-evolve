@@ -1,82 +1,18 @@
 /** libchai-evolve v3 核心类型定义（问题定义与求解手段解耦 + 双目标元演化 + 多核解池协同） */
 
-export type Direction = "minimize" | "maximize";
 export type EvolutionMode = "fixed" | "adaptive";
-export type EvolutionGoal = "algorithm" | "solution";
-
-export type ImeVariableKind =
-  | "element_key_mapping"
-  | "split_choice"
-  | "root_selection"
-  | "coding_rule"
-  | "custom";
-
-export interface ImeDecisionVariable {
-  kind: ImeVariableKind;
-  name: string;
-  description: string;
-  coupledWith?: string[];
-}
-
-export type ImeObjectiveKind =
-  | "collisions"
-  | "weighted_collisions"
-  | "code_length"
-  | "ergonomics"
-  | "key_balance"
-  | "custom";
-
-export interface ImeObjectiveComponent {
-  kind: ImeObjectiveKind;
-  name: string;
-  weight?: number;
-  weighted?: boolean;
-  description: string;
-}
-
-export interface ImeProblemSpec {
-  codeLength: {
-    min: number;
-    max: number;
-    disjointByLength?: boolean;
-    notes?: string;
-  };
-  alphabetSize: number;
-  corpusSize?: number;
-  decisionVariables: ImeDecisionVariable[];
-  objectives: ImeObjectiveComponent[];
-  constraints?: string[];
-}
-
-export interface TieBreaker {
-  metric: string;
-  direction: Direction;
-}
 
 export interface DisplayMetric {
   metric: string;
   label: string;
-  /** 格式化方式：".2f" | ".3f" | ",.0f" | "d" | "pct" */
+  /** 格式化方式：".2f" | ".3f" | ",.0f" | "g" | "d" | "pct" */
   fmt?: string;
 }
 
 export interface ObjectiveConfig {
   metric: string;
-  direction: Direction;
-  tieBreakers: TieBreaker[];
+  tieBreakers: string[];
   displayMetrics: DisplayMetric[];
-  lowerBound?: number;
-  upperBound?: number;
-  throughputMetric?: string;
-}
-
-export interface PolicyConfig {
-  forbiddenPatterns: string[];
-  commentPrefix?: string;
-  requiredMarkers: string[];
-  /** 问题级覆盖（可选，通常由框架级默认反膨胀上限控制） */
-  codeLineSoftLimit?: number;
-  codeLineHardLimit?: number;
 }
 
 /** 单解客观评分结果（由问题专属 score.ts 返回） */
@@ -89,46 +25,11 @@ export interface SolutionScoreResult {
   metrics?: Record<string, number>;
 }
 
-/** 问题专属纯评分模块契约：仅负责加载只读数据、核验解约束并计算主目标与统计量 */
-export interface ProblemScorerModule<TData = unknown> {
-  /** 可选：预加载问题只读数据（一次多种子评测仅调用一次，避免重复读盘） */
-  loadData?: (dataDir: string) => TData | Promise<TData>;
-  /** 核验单个解文件是否满足硬约束，并从头重算精确主目标与附加统计数据 */
-  evaluateSolution: (solutionPath: string, data: TData) => SolutionScoreResult | Promise<SolutionScoreResult>;
-}
+/** 求解器与评分器交换的 JSON 值。 */
+export type Solution = null | boolean | number | string | Solution[] | { [key: string]: Solution };
 
-/** 求解器运行配置（零模板无壳模式：直接编译并按统一 CLI 协议运行单个候选求解器文件） */
-export interface SolverRunnerConfig {
-  /** 求解器运行器类型（当前内置 rust 单文件直编模式） */
-  kind: "rust";
-  /** 问题只读数据目录（绝对路径，配置中可写相对 problemDir 的路径，默认 data） */
-  dataDir: string;
-  /** 编译产物二进制名（默认 <problemName>_solver） */
-  binaryName: string;
-  /** 可选：若求解器在 meta.json 中自报了目标值（优先 reported_objective，其次此字段），则核验其与官方验算的一致性 */
-  reportedObjectiveField?: string;
-  /** 自报目标值与官方独立验算值之间允许的绝对误差容差（整数目标默认 0，浮点目标可设如 1e-6） */
-  reportedTolerance: number;
-  /** 传给求解器二进制的额外命令行参数 */
-  extraArgs: string[];
-}
-
-/** 问题客观评分器配置 */
-export interface ScorerConfig {
-  /** 评分模块绝对路径（如 problems/nile/score.ts） */
-  modulePath: string;
-  /** 评分器读取的数据目录（绝对路径，默认与 solver.dataDir 或 problemDir/data 一致） */
-  dataDir: string;
-}
-
-export interface VerifierConfig {
-  selfTestSeeds: string;
-  fullBudget: number;
-  fullSeeds: string;
-  selfTestBudget: number;
-  maxEvalConcurrency: number;
-  artifactFilename?: string;
-}
+/** 核验问题约束并独立计算最小化目标。 */
+export type EvaluateSolution = (solution: Solution) => SolutionScoreResult | Promise<SolutionScoreResult>;
 
 export type IslandMode = "explore" | "deepen" | "simplify" | "refresh" | "refine" | "breaker";
 
@@ -150,32 +51,17 @@ export interface SynthesisSpec {
   mission: string;
 }
 
-/**
- * 极简问题契约：只描述「问题是什么」与「如何客观验解」。
- * baselineFile / islands / synthesisVariants 均为可选，
- * 缺省时完全由框架的 Scout + Bootstrap + Meta-Director Agent 从零动态生成并演化。
- */
+/** 框架从问题目录推导的运行信息。 */
 export interface ProblemConfig {
   name: string;
   title: string;
-  description: string;
   problemDir: string;
+  descriptionPath: string;
+  scorerPath: string;
+  dataDir: string;
   candidateFilename: string;
-  /** 可选参考基线文件；省略时由 Phase 0 Bootstrap Agent 从零构建 */
-  baselineFile?: string;
-  /** 可选冠军同步目标路径 */
-  syncTargetFile?: string;
-  contextFiles: string[];
-  immutablePaths: string[];
-  extraRules: string[];
   objective: ObjectiveConfig;
-  ime?: ImeProblemSpec;
-  solver?: SolverRunnerConfig;
-  scorer?: ScorerConfig;
-  verifier: VerifierConfig;
-  policy: PolicyConfig;
-  islands: IslandSpec[];
-  synthesisVariants: SynthesisSpec[];
+  evaluate: EvaluateSolution;
 }
 
 export interface EvalReport {
@@ -185,11 +71,11 @@ export interface EvalReport {
   metrics?: Record<string, number>;
   /** 可选按随机种子拆分的主指标值，用于配对统计显著性检验 */
   seed_scores?: Record<string, number>;
-  /** 可选热启动评测起点目标值（solution 模式下从当前全局最优出发） */
+  /** 可选热启动评测起点目标值（从当前全局最优出发） */
   warm_base_objective?: number;
   /** 可选热启动评测主指标值（仅当提供 --init 初始解或附加热启动评测时产生） */
   warm_start_objective?: number;
-  /** 可选热启动相对起点的增量（warm_start_objective - warm_base_objective，minimize 下负值代表直接突破） */
+  /** 可选热启动相对起点的增量（warm_start_objective - warm_base_objective，负值代表改进） */
   warm_delta?: number;
   /** 可选热启动产出解与起点解之间的归一化结构位移（0=原地未动，>0 表示发生了结构重排/等值漂移） */
   warm_distance?: number;
@@ -271,7 +157,6 @@ export interface SolutionImprovementEvent {
 export interface SolutionPoolState {
   schemaVersion: number;
   problemName: string;
-  direction: Direction;
   poolSize: number;
   totalEvaluated: number;
   totalAdmitted: number;
@@ -352,7 +237,16 @@ export interface Individual {
   keyMechanisms: string[];
   agentNotes: string;
   primaryMetric: number | null;
-  /** 可选官方热启动评测指标（solution 模式下以当前全局最优为起点同步评估） */
+  pairedEvidence?: {
+    parentId: string;
+    hypothesis: string;
+    mode: "cold" | "warm";
+    parentSolutionId?: string;
+    budgetSecs: number;
+    pairs: Array<{ seed: number; candidate: number; parent: number }>;
+    verdict: "supported" | "uncertain" | "worse";
+  };
+  /** 可选官方热启动评测指标（以当前全局最优为起点同步评估） */
   warmBaseObjective?: number | null;
   warmObjective?: number | null;
   warmDelta?: number | null;
@@ -421,19 +315,16 @@ export interface GenerationAudit {
 export interface RunSettings {
   runName: string;
   problem: string;
-  /** 演化终极目标：algorithm（冷启动算法探索，默认）或 solution（总预算内从零寻找极致最优解） */
-  goal: EvolutionGoal;
-  /** 总墙钟时间预算（秒，仅 solution 模式必填，algorithm 模式可选） */
-  wallBudgetSecs?: number;
-  /** 总可用 CPU 核数预算（默认 4；solution 模式下用于驱动多核解池求解工厂） */
+  /** 总墙钟与可用 CPU 核数共同限定整次求解预算。 */
+  wallBudgetSecs: number;
   cores: number;
-  /** solution 模式下最后全核纯冲刺期占总墙钟预算的比例（默认 0.2） */
+  /** 最后全核纯冲刺期占总墙钟预算的比例（默认 0.12） */
   sprintRatio: number;
   /** 多样化精英解池容量（默认 24） */
   poolSize: number;
   /** 可选逗号分隔的历史演化运行目录列表，导入其中的精英解法与解供本轮从零知识演化借鉴学习 */
   importRuns?: string[];
-  /** 是否在 solution 模式下放宽候选算法多线程限制（默认 false，推荐进程级多核协作） */
+  /** 是否在 放宽候选算法多线程限制（默认 false，推荐进程级多核协作） */
   allowMultithread: boolean;
   baselineOverride?: string;
   zeroBaseline: boolean;
@@ -464,12 +355,12 @@ export interface RunSettings {
   includeSynthesisPhase: boolean;
   numSynthesisVariants: number;
   recordToLedger: boolean;
-  syncBestToTarget: boolean;
 }
 
 export interface PersistedState {
   schemaVersion: number;
   problemName: string;
+  problemDir?: string;
   config: RunSettings;
   specs: IslandSpec[];
   retiredSpecs: Array<IslandSpec & { retiredAtGen: number; reason: string }>;
@@ -483,7 +374,7 @@ export interface PersistedState {
   stoppedEarly: boolean;
   stopReason: string;
   synthesisCompleted: boolean;
-  /** 本次运行是否已正常结束（含 solution 模式跑满墙钟预算完成冲刺收尾） */
+  /** 本次运行是否已正常结束（含 限时求解跑满墙钟预算完成冲刺收尾） */
   runCompleted?: boolean;
   startedAtMs?: number;
   deadlineAtMs?: number;

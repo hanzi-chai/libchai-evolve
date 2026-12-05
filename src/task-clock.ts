@@ -18,7 +18,6 @@ export interface TaskClockRecord {
   runStartedAtMs?: number;
   runDeadlineAtMs?: number;
   sprintReserveSecs?: number;
-  goal: "algorithm" | "solution";
 }
 
 const CHECK_TIME_SCRIPT = `#!/usr/bin/env bun

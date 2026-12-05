@@ -5,9 +5,11 @@
  * - 配对多种子统计显著性检测、跨岛同质化审计与自适应停滞/换血状态追踪
  */
 
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
-import { isObjectiveBetter, orientMetric } from "./problem.ts";
+import { existingSolutionPath, SOLUTION_FILENAME } from "./solution.ts";
+import { readTrials } from "./trials.ts";
 import type {
   EvalReport,
   FoundrySummary,
@@ -20,6 +22,7 @@ import type {
   ProblemConfig,
   RunSettings,
   SolutionPoolState,
+  SolutionRecord,
 } from "./types.ts";
 import {
   countFileLines,
@@ -28,10 +31,17 @@ import {
   formatDurationSecs,
   formatMetricValue,
   nowTimestamp,
+  RESULTS_DIR,
   readJsonIfExists,
   sha256Hex,
   writeJsonAtomic,
 } from "./utils.ts";
+
+function atomicCopy(source: string, target: string): void {
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.copyFileSync(source, tmp);
+  fs.renameSync(tmp, target);
+}
 
 export interface GenerationProgressEval {
   prevBestPrimary: number | null;
@@ -105,6 +115,7 @@ export class IslandDB {
     const payload: PersistedState = {
       schemaVersion: 5,
       problemName: this.problem.name,
+      problemDir: this.problem.problemDir,
       config: this.config,
       specs: this.specs,
       retiredSpecs: this.retiredSpecs,
@@ -139,9 +150,14 @@ export class IslandDB {
   static load(runDir: string, problem: ProblemConfig): IslandDB {
     const statePath = path.join(path.resolve(runDir), "state.json");
     const raw = JSON.parse(fs.readFileSync(statePath, "utf-8")) as PersistedState;
+    const { goal: _legacyGoal, ...settings } = raw.config as RunSettings & { goal?: string };
     const normalizedConfig: RunSettings = {
-      ...raw.config,
-      goal: raw.config.goal ?? "algorithm",
+      ...settings,
+      wallBudgetSecs:
+        settings.wallBudgetSecs ??
+        (raw.deadlineAtMs && raw.startedAtMs && raw.deadlineAtMs > raw.startedAtMs
+          ? Math.ceil((raw.deadlineAtMs - raw.startedAtMs) / 1000)
+          : 3600),
       cores: raw.config.cores ?? Math.max(1, raw.config.maxEvalConcurrency ?? 4),
       sprintRatio: raw.config.sprintRatio ?? 0.2,
       poolSize: raw.config.poolSize ?? 24,
@@ -178,15 +194,13 @@ export class IslandDB {
     if (a.valid !== b.valid) return a.valid ? -1 : 1;
     if (!a.valid && !b.valid) return a.id.localeCompare(b.id);
     const obj = this.problem.objective;
-    const pa = orientMetric(obj.direction, a.primaryMetric ?? Number.POSITIVE_INFINITY);
-    const pb = orientMetric(obj.direction, b.primaryMetric ?? Number.POSITIVE_INFINITY);
+    const pa = a.primaryMetric ?? Number.POSITIVE_INFINITY;
+    const pb = b.primaryMetric ?? Number.POSITIVE_INFINITY;
     if (pa !== pb) return pa - pb;
-    for (const tb of obj.tieBreakers) {
-      const va = a.metrics[tb.metric];
-      const vb = b.metrics[tb.metric];
-      const oa = va !== undefined ? orientMetric(tb.direction, va) : Number.POSITIVE_INFINITY;
-      const ob = vb !== undefined ? orientMetric(tb.direction, vb) : Number.POSITIVE_INFINITY;
-      if (oa !== ob) return oa - ob;
+    for (const metric of obj.tieBreakers) {
+      const va = a.metrics[metric] ?? Number.POSITIVE_INFINITY;
+      const vb = b.metrics[metric] ?? Number.POSITIVE_INFINITY;
+      if (va !== vb) return va - vb;
     }
     return a.id.localeCompare(b.id);
   }
@@ -254,28 +268,27 @@ export class IslandDB {
   compareForDeepRefinement(a: Individual, b: Individual): number {
     if (a.valid !== b.valid) return a.valid ? -1 : 1;
     if (!a.valid && !b.valid) return a.id.localeCompare(b.id);
-    const dir = this.problem.objective.direction;
 
     const bestDeepOf = (ind: Individual): number => {
       const vals: number[] = [];
       if (typeof ind.foundryBestObjective === "number" && Number.isFinite(ind.foundryBestObjective)) {
-        vals.push(orientMetric(dir, ind.foundryBestObjective));
+        vals.push(ind.foundryBestObjective);
       }
       if (
         typeof ind.warmObjective === "number" &&
         Number.isFinite(ind.warmObjective) &&
         typeof ind.warmDelta === "number" &&
-        ((dir === "minimize" && ind.warmDelta < 0) || (dir === "maximize" && ind.warmDelta > 0))
+        ind.warmDelta < 0
       ) {
-        vals.push(orientMetric(dir, ind.warmObjective));
+        vals.push(ind.warmObjective);
       }
       if (
         typeof ind.warmMidObjective === "number" &&
         Number.isFinite(ind.warmMidObjective) &&
         typeof ind.warmMidDelta === "number" &&
-        ((dir === "minimize" && ind.warmMidDelta < 0) || (dir === "maximize" && ind.warmMidDelta > 0))
+        ind.warmMidDelta < 0
       ) {
-        vals.push(orientMetric(dir, ind.warmMidObjective));
+        vals.push(ind.warmMidObjective);
       }
       return vals.length > 0 ? Math.min(...vals) : Number.POSITIVE_INFINITY;
     };
@@ -286,12 +299,10 @@ export class IslandDB {
 
     const warmGainOf = (ind: Individual): number => {
       const wd =
-        typeof ind.warmDelta === "number" && Number.isFinite(ind.warmDelta)
-          ? Math.max(0, dir === "minimize" ? -ind.warmDelta : ind.warmDelta)
-          : 0;
+        typeof ind.warmDelta === "number" && Number.isFinite(ind.warmDelta) ? Math.max(0, -ind.warmDelta) : 0;
       const wmd =
         typeof ind.warmMidDelta === "number" && Number.isFinite(ind.warmMidDelta)
-          ? Math.max(0, dir === "minimize" ? -ind.warmMidDelta : ind.warmMidDelta)
+          ? Math.max(0, -ind.warmMidDelta)
           : 0;
       const fwi = ind.foundryWarmImprovements ?? 0;
       const fbi = ind.foundryBestImprovements ?? 0;
@@ -306,11 +317,20 @@ export class IslandDB {
 
   /** 按岛屿角色返回最匹配的主父代（breaker/refine 看深水破壁实效，其余看冷启均值与缩放） */
   islandBestForMode(islandIdx: number, mode?: IslandSpec["mode"], minGen?: number): Individual | null {
-    const cands = this.islandHistory(islandIdx).filter(
+    const eligible = this.islandHistory(islandIdx).filter(
       (i) => i.valid && (minGen === undefined || i.generation >= minGen),
     );
-    if (cands.length === 0) return null;
-    if (this.config.goal === "solution" && (mode === "breaker" || mode === "refine")) {
+    if (!eligible.length) return null;
+    const pool = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
+    const producer = pool?.solutions.find((s) => s.id === pool.bestSolutionId)?.sourceAlgorithmId;
+    const cands = eligible.filter(
+      (i) =>
+        !i.pairedEvidence ||
+        i.pairedEvidence.verdict === "supported" ||
+        i.id === producer ||
+        !eligible.some((p) => p.id === i.pairedEvidence!.parentId),
+    );
+    if (mode === "breaker" || mode === "refine") {
       cands.sort((a, b) => this.compareForDeepRefinement(a, b));
       return cands[0];
     }
@@ -381,14 +401,13 @@ export class IslandDB {
       (i): i is Individual & { primaryMetric: number } => i.primaryMetric !== null,
     );
     if (valids.length === 0) return [];
-    const dir = this.problem.objective.direction;
-    const bestOriented = orientMetric(dir, valids[0].primaryMetric);
-    const tolerance = Math.max(Math.abs(bestOriented) * 0.06, 5.0);
+    const bestObjective = valids[0].primaryMetric;
+    const tolerance = Math.max(Math.abs(bestObjective) * 0.06, 5.0);
 
-    const eligible = valids.filter((i) => orientMetric(dir, i.primaryMetric) <= bestOriented + tolerance);
+    const eligible = valids.filter((i) => i.primaryMetric <= bestObjective + tolerance);
 
     const vec = (i: Individual & { primaryMetric: number }): [number, number, number, number] => [
-      orientMetric(dir, i.primaryMetric),
+      i.primaryMetric,
       i.codeLines || 999999,
       i.metrics.seed_spread ?? 999999,
       -(i.metrics.moves_per_sec ?? 0),
@@ -408,19 +427,13 @@ export class IslandDB {
     }
 
     // solution 模式下额外保护已实测能直接打破历史最优的热启动破壁者（避免因冷启动略弱而被完全挤出视野）
-    if (this.config.goal === "solution") {
-      const warmBreakers = valids.filter((i) => {
-        if (typeof i.warmDelta !== "number" || !Number.isFinite(i.warmDelta)) return false;
-        return dir === "minimize" ? i.warmDelta < 0 : i.warmDelta > 0;
-      });
-      warmBreakers.sort((a, b) => {
-        const da = dir === "minimize" ? (a.warmDelta ?? 0) : -(a.warmDelta ?? 0);
-        const db = dir === "minimize" ? (b.warmDelta ?? 0) : -(b.warmDelta ?? 0);
-        return da - db;
-      });
-      for (const wb of warmBreakers.slice(0, 2)) {
-        if (!front.some((f) => f.id === wb.id)) front.push(wb);
-      }
+    const warmBreakers = valids.filter((i) => {
+      if (typeof i.warmDelta !== "number" || !Number.isFinite(i.warmDelta)) return false;
+      return i.warmDelta < 0;
+    });
+    warmBreakers.sort((a, b) => (a.warmDelta ?? 0) - (b.warmDelta ?? 0));
+    for (const wb of warmBreakers.slice(0, 2)) {
+      if (!front.some((f) => f.id === wb.id)) front.push(wb);
     }
 
     front.sort((a, b) => this.compareIndividuals(a, b));
@@ -481,49 +494,39 @@ export class IslandDB {
     return { pairs, collapsedPairs: pairs.filter((p) => p.similarity >= 0.6) };
   }
 
-  /** 客观评估第 `gen` 代是否取得了统计显著的主目标推进或实质性帕累托前沿扩展。 */
+  private generationOpeningPath(gen: number): string {
+    return path.join(this.runDir, `gen_${String(gen).padStart(2, "0")}`, "opening_record.json");
+  }
+
+  captureGenerationStart(gen: number, objective?: number | null): void {
+    const file = this.generationOpeningPath(gen);
+    if (fs.existsSync(file)) return;
+    const best =
+      objective ??
+      readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"))?.bestObjective ??
+      null;
+    writeJsonAtomic(file, { objective: best });
+  }
+
+  /** 单解纪录按本代开场快照比较。冷启动校准与代内配对另外展示。 */
   evaluateGenerationProgress(gen: number): GenerationProgressEval {
-    const genCands = this.validIndividuals(gen).filter(
-      (i) => i.generation === gen && !i.unchangedFromParent,
-    );
-    const prevBest = this.globalBest(gen - 1);
-    const realValidUpToGen = this.validIndividuals(gen).filter((i) => !i.unchangedFromParent);
-    const curBest = realValidUpToGen.length > 0 ? realValidUpToGen[0] : this.globalBest(gen);
-    const dir = this.problem.objective.direction;
+    const genCands = this.validIndividuals(gen).filter((i) => i.generation === gen && !i.unchangedFromParent);
     const eps = this.config.improvementEpsilon;
-
-    let primaryImproved = false;
-    let pairedSeedWins = 0;
-    let pairedSeedTotal = 0;
-
-    if (curBest?.valid && curBest.primaryMetric !== null) {
-      if (!prevBest?.valid || prevBest.primaryMetric === null) {
-        primaryImproved = true;
-      } else {
-        const prevO = orientMetric(dir, prevBest.primaryMetric);
-        const curO = orientMetric(dir, curBest.primaryMetric);
-        const gain = prevO - curO; // > 0 表示进步
-
-        // 配对种子检验：统计新冠军在共同随机种子上胜过旧冠军的次数
-        for (const [seed, curVal] of Object.entries(curBest.seedScores)) {
-          const prevVal = prevBest.seedScores[seed];
-          if (prevVal === undefined) continue;
-          pairedSeedTotal += 1;
-          if (isObjectiveBetter(dir, curVal, prevVal)) pairedSeedWins += 1;
-        }
-
-        const majorityPairedWin = pairedSeedTotal > 0 && pairedSeedWins > pairedSeedTotal / 2;
-        if (gain >= eps || (gain > 0 && majorityPairedWin)) {
-          primaryImproved = true;
-        }
-      }
-    }
+    const before = readJsonIfExists<{ objective: number | null }>(this.generationOpeningPath(gen));
+    const pool = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
+    const current = pool?.bestObjective ?? null;
+    const primaryImproved = Boolean(
+      before && current !== null && (before.objective === null || current < before.objective),
+    );
+    const pairs = genCands.flatMap((ind) => ind.pairedEvidence?.pairs ?? []);
+    const pairedSeedWins = pairs.filter((p) => p.candidate < p.parent).length;
+    const pairedSeedTotal = pairs.length;
 
     const frontBefore = this.paretoFrontier(gen - 1);
     const frontAfter = this.paretoFrontier(gen);
     const approxDominates = (oldInd: Individual, cand: Individual): boolean => {
-      const oldP = orientMetric(dir, oldInd.primaryMetric ?? Number.POSITIVE_INFINITY);
-      const candP = orientMetric(dir, cand.primaryMetric ?? Number.POSITIVE_INFINITY);
+      const oldP = oldInd.primaryMetric ?? Number.POSITIVE_INFINITY;
+      const candP = cand.primaryMetric ?? Number.POSITIVE_INFINITY;
       const oldL = oldInd.codeLines || 999999;
       const candL = cand.codeLines || 999999;
       const oldS = oldInd.metrics.seed_spread ?? 999999;
@@ -547,8 +550,8 @@ export class IslandDB {
     const paretoExpanded = newParetoIds.length > 0;
 
     return {
-      prevBestPrimary: prevBest?.primaryMetric ?? null,
-      newBestPrimary: curBest?.primaryMetric ?? null,
+      prevBestPrimary: before?.objective ?? null,
+      newBestPrimary: current,
       primaryImproved,
       pairedSeedWins,
       pairedSeedTotal,
@@ -573,8 +576,7 @@ export class IslandDB {
     const minGen = spec?.bornAtGen && spec.bornAtGen > 0 ? spec.bornAtGen + 1 : undefined;
     // 按岛屿角色沿袭本岛自身血统（breaker/refine 选真实深水破壁最强者，其余选冷启最强者；无有效史退回干净基线）
     const ownBest =
-      this.islandBestForMode(islandIdx, spec?.mode, minGen) ??
-      this.islandBestForMode(islandIdx, spec?.mode);
+      this.islandBestForMode(islandIdx, spec?.mode, minGen) ?? this.islandBestForMode(islandIdx, spec?.mode);
     const parent = ownBest ?? validBase ?? this.globalBest();
     const n = this.specs.length;
     if (nextGen <= 1 || n < 2) {
@@ -725,11 +727,7 @@ export class IslandDB {
       metrics.throughput_ratio = refMps > 0 ? Math.round((metrics.moves_per_sec / refMps) * 100) / 100 : 1.0;
     }
 
-    const copyNum = (
-      val: unknown,
-      onInd: (n: number) => void,
-      metricKey?: string,
-    ) => {
+    const copyNum = (val: unknown, onInd: (n: number) => void, metricKey?: string) => {
       if (typeof val === "number" && Number.isFinite(val)) {
         onInd(val);
         if (metricKey) metrics[metricKey] = val;
@@ -755,11 +753,7 @@ export class IslandDB {
     // 核对候选源码与主父代是否逐字节一致（防止回退零改动文件靠随机种子噪声被误判为显著进步）
     ind.unchangedFromParent = false;
     const primaryParent = ind.parentIds.length > 0 ? this.individuals[ind.parentIds[0]] : undefined;
-    if (
-      primaryParent &&
-      fs.existsSync(ind.codePath) &&
-      fs.existsSync(primaryParent.codePath)
-    ) {
+    if (primaryParent && fs.existsSync(ind.codePath) && fs.existsSync(primaryParent.codePath)) {
       try {
         const hCur = sha256Hex(fs.readFileSync(ind.codePath, "utf-8"));
         const hPar = sha256Hex(fs.readFileSync(primaryParent.codePath, "utf-8"));
@@ -777,38 +771,117 @@ export class IslandDB {
     return ind;
   }
 
-  syncChampionFiles(syncToTarget = false): Individual | null {
-    const champ = this.globalBest();
-    if (!champ) return null;
-    const champDir = path.join(this.runDir, "champion");
-    ensureDir(champDir);
-
-    if (fs.existsSync(champ.codePath)) {
-      fs.copyFileSync(champ.codePath, path.join(champDir, `best_${this.problem.candidateFilename}`));
+  syncChampionFiles(): Individual | null {
+    const state = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
+    const best = state?.solutions.find((s) => s.id === state.bestSolutionId);
+    // 旧版无解池运行保留原校准产物，直到获得独立验算的单解。
+    if (!best) return this.globalBest();
+    const producer = this.individuals[best.sourceAlgorithmId];
+    const code =
+      producer?.codePath ?? this.importedAlgorithms.find((a) => a.id === best.sourceAlgorithmId)?.codePath;
+    const candidateName = `best_${this.problem.candidateFilename}`;
+    const championDir = path.join(this.runDir, "champion");
+    ensureDir(championDir);
+    const publish = (dir: string, originCode = code) => {
+      const algorithm = path.join(dir, candidateName);
+      if (originCode && fs.existsSync(originCode)) atomicCopy(originCode, algorithm);
+      else fs.rmSync(algorithm, { force: true });
+    };
+    publish(championDir);
+    writeJsonAtomic(path.join(championDir, "best_report.json"), {
+      valid: true,
+      objective: best.objective,
+      metrics: best.metrics,
+      solutionId: best.id,
+      algorithmId: best.sourceAlgorithmId,
+      parentSolutionId: best.parentSolutionId,
+      seed: best.seed,
+    });
+    if (this.config.recordToLedger) {
+      const dir = path.join(RESULTS_DIR, this.problem.name);
+      ensureDir(dir);
+      // 不同运行可同时发布同一问题。将比较和发布置于同一写事务，清单最后提交。
+      const lock = new Database(path.join(dir, "records.sqlite"), { create: true });
+      try {
+        lock.exec("PRAGMA busy_timeout = 10000");
+        lock
+          .transaction(() => {
+            const meta = path.join(dir, "best_summary.json");
+            const prev = readJsonIfExists<{
+              solutionId?: string;
+              objective?: number;
+              runDir?: string;
+              metrics?: { best_objective?: number };
+            }>(meta);
+            const previous = prev?.objective ?? prev?.metrics?.best_objective;
+            let record = best;
+            let originRun = this.runDir;
+            let originCode: string | undefined = code;
+            const immutableFile = path.join(this.runDir, "solutions", path.basename(best.filePath));
+            let sourceFile = fs.existsSync(immutableFile) ? immutableFile : existingSolutionPath(championDir);
+            if (prev?.runDir && !prev.solutionId) {
+              // 旧摘要保存冷启冠军。历史解池的独立验算单解可能优于本次，须先恢复。
+              const oldDir = fs.existsSync(prev.runDir)
+                ? prev.runDir
+                : path.join(dir, path.basename(prev.runDir));
+              const oldPool = readJsonIfExists<SolutionPoolState>(
+                path.join(oldDir, "solutions", "pool.json"),
+              );
+              const archived =
+                oldPool?.solutions.find((r) => r.id === oldPool.bestSolutionId) ??
+                readJsonIfExists<SolutionRecord>(path.join(oldDir, "champion", "best_solution_meta.json"));
+              if (archived && best.objective >= archived.objective) {
+                const immutableFile = path.join(oldDir, "solutions", path.basename(archived.filePath));
+                const oldFile = fs.existsSync(immutableFile)
+                  ? immutableFile
+                  : existingSolutionPath(path.join(oldDir, "champion"));
+                const contents = fs
+                  .readFileSync(oldFile, "utf8")
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .filter(Boolean)
+                  .join("\n");
+                if (sha256Hex(contents) !== archived.hash) throw new Error(`历史冠军解校验失败：${oldFile}`);
+                const oldState = readJsonIfExists<PersistedState>(path.join(oldDir, "state.json"));
+                const historicalCode =
+                  oldState?.individuals?.[archived.sourceAlgorithmId]?.codePath ??
+                  oldState?.importedAlgorithms?.find((i) => i.id === archived.sourceAlgorithmId)?.codePath;
+                record = archived;
+                originRun = oldDir;
+                sourceFile = oldFile;
+                originCode =
+                  historicalCode && path.resolve(oldDir, path.relative(prev.runDir, historicalCode));
+              }
+            }
+            if (
+              previous !== undefined &&
+              !(record.objective < previous || (!prev?.solutionId && record.objective === previous))
+            )
+              return;
+            atomicCopy(sourceFile, path.join(dir, SOLUTION_FILENAME));
+            publish(dir, originCode ?? "");
+            writeJsonAtomic(meta, {
+              solutionId: record.id,
+              objective: record.objective,
+              id: record.sourceAlgorithmId,
+              runDir: originRun,
+              algorithmName: record.sourceAlgorithmName,
+              parentSolutionId: record.parentSolutionId,
+              seed: record.seed,
+              metrics: record.metrics,
+              updatedAt: nowTimestamp(),
+            });
+          })
+          .immediate();
+      } finally {
+        lock.close();
+      }
     }
-    // 在 solution 模式下，champion 解文件由 SolutionPool 独占维护，绝不用较弱的单次算法评测产物覆盖全局最优解
-    const poolState = readJsonIfExists<SolutionPoolState>(path.join(this.runDir, "solutions", "pool.json"));
-    const poolHasBest = Boolean(this.config.goal === "solution" && poolState?.bestSolutionId);
-    if (!poolHasBest && champ.artifactPath && fs.existsSync(champ.artifactPath)) {
-      const artName = this.problem.verifier.artifactFilename ?? path.basename(champ.artifactPath);
-      fs.copyFileSync(champ.artifactPath, path.join(champDir, artName));
-    }
-    if (champ.evalJsonPath && fs.existsSync(champ.evalJsonPath)) {
-      fs.copyFileSync(champ.evalJsonPath, path.join(champDir, "best_report.json"));
-    }
-
-    const base = this.baseline();
-    const beatsBase = !base || this.compareIndividuals(champ, base) < 0;
-    if (syncToTarget && beatsBase && this.problem.syncTargetFile && fs.existsSync(champ.codePath)) {
-      ensureDir(path.dirname(this.problem.syncTargetFile));
-      fs.copyFileSync(champ.codePath, this.problem.syncTargetFile);
-    }
-    return champ;
+    return producer ?? null;
   }
 
   recordToProblemLedger(ind: Individual, problemResultsDir: string): void {
     ensureDir(problemResultsDir);
-    const ledger = path.join(problemResultsDir, "experiments.tsv");
     const metricCols = [
       this.problem.objective.metric,
       "code_lines",
@@ -827,7 +900,15 @@ export class IslandDB {
       ...metricCols,
       "algorithm",
     ];
-    const writeHeader = !fs.existsSync(ledger);
+    const headerLine = header.join("\t");
+    const original = path.join(problemResultsDir, "experiments.tsv");
+    const previousHeader = fs.existsSync(original) ? fs.readFileSync(original, "utf8").split("\n", 1)[0] : "";
+    // 旧版按问题配置输出列。避免把统一列格式追加到旧表下。
+    const ledger =
+      previousHeader && previousHeader !== headerLine
+        ? path.join(problemResultsDir, "experiments-v2.tsv")
+        : original;
+    const writeHeader = ledger === original ? !previousHeader : !fs.existsSync(ledger);
     const esc = (s: unknown) => String(s ?? "").replace(/[\t\r\n]+/g, " ");
     const row = [
       nowTimestamp(),
@@ -840,37 +921,38 @@ export class IslandDB {
       ...metricCols.map((m) => (ind.valid && ind.metrics[m] !== undefined ? ind.metrics[m] : "")),
       ind.algorithmName || ind.error.slice(0, 120),
     ];
-    const lines = writeHeader ? [header.join("\t"), row.map(esc).join("\t")] : [row.map(esc).join("\t")];
+    const lines = writeHeader ? [headerLine, row.map(esc).join("\t")] : [row.map(esc).join("\t")];
     fs.appendFileSync(ledger, `${lines.join("\n")}\n`, "utf-8");
-
-    if (!ind.valid || ind.primaryMetric === null) return;
-    const bestMetaPath = path.join(problemResultsDir, "best_summary.json");
-    const prev = readJsonIfExists<{ primaryMetric?: number }>(bestMetaPath);
-    if (
-      prev?.primaryMetric === undefined ||
-      isObjectiveBetter(this.problem.objective.direction, ind.primaryMetric, prev.primaryMetric)
-    ) {
-      writeJsonAtomic(bestMetaPath, {
-        id: ind.id,
-        runDir: this.runDir,
-        agent: ind.agentName,
-        algorithmName: ind.algorithmName,
-        primaryMetricName: this.problem.objective.metric,
-        primaryMetric: ind.primaryMetric,
-        metrics: ind.metrics,
-        updatedAt: nowTimestamp(),
-      });
-      if (fs.existsSync(ind.codePath)) {
-        fs.copyFileSync(ind.codePath, path.join(problemResultsDir, `best_${this.problem.candidateFilename}`));
-      }
-      if (ind.artifactPath && fs.existsSync(ind.artifactPath)) {
-        const artName = this.problem.verifier.artifactFilename ?? path.basename(ind.artifactPath);
-        fs.copyFileSync(ind.artifactPath, path.join(problemResultsDir, artName));
-      }
-    }
   }
 
-  /** 生成供提示词引用的「历史运行导入解法」极简只读索引（未导入历史运行时返回空串，零额外 token） */
+  /** 官方留出配对和岛内自测分开标注，最后一代未能安排元反思时也保留消融。 */
+  evidenceSummary(ind: Individual): string {
+    const data = readJsonIfExists<{ ablations?: Array<Record<string, unknown>> }>(
+      path.join(path.dirname(ind.codePath), "agent_result.json"),
+    );
+    const evidence = ind.pairedEvidence;
+    const details = evidence
+      ? [
+          `独立留出配对 ${evidence.mode}，${evidence.budgetSecs}s，父代 ${evidence.parentId}${evidence.parentSolutionId ? "，初解 " + evidence.parentSolutionId : ""}，${evidence.pairs.map((p) => `${p.seed}:${p.parent}→${p.candidate}`).join("、") || "预算内未获完整配对"}，${{ supported: "两次同向改善", worse: "两次同向退步", uncertain: "证据待定" }[evidence.verdict]}`,
+        ]
+      : [];
+    for (const a of Array.isArray(data?.ablations) ? data.ablations : []) {
+      if (
+        a &&
+        typeof a.seed === "number" &&
+        typeof a.controlObjective === "number" &&
+        typeof a.variantObjective === "number"
+      ) {
+        details.push(
+          `岛内消融 ${a.hypothesis}，${a.control} / ${a.variant}，${a.initId ?? "冷启"}，种子 ${a.seed}，${a.budgetSecs}s，${a.controlObjective}→${a.variantObjective}`,
+        );
+      }
+    }
+    if (!data?.ablations?.length && ind.agentNotes)
+      details.push("岛内自述 " + ind.agentNotes.replace(/\s+/g, " "));
+    return details.join("；");
+  }
+
   formatImportedAlgorithmsForPrompt(maxRows = 8): string {
     if (this.importedAlgorithms.length === 0) return "";
     const rows = this.importedAlgorithms.slice(0, maxRows).map((a, idx) => {
@@ -941,15 +1023,11 @@ export class IslandDB {
       disp.unshift({ metric: obj.metric, label: obj.metric, fmt: ".2f" });
     }
 
-    const goalLabel =
-      this.config.goal === "solution"
-        ? `\`solution\`（限定总预算 ${this.config.cores} 核 × ${this.config.wallBudgetSecs ? formatDurationSecs(this.config.wallBudgetSecs) : "-"} 从零寻找极致最优解）`
-        : `\`algorithm\`（冷启动单核算法公平演化）`;
-
+    const goalLabel = `${this.config.cores} 核 × ${this.config.wallBudgetSecs ? formatDurationSecs(this.config.wallBudgetSecs) : "限定墙钟"}内获得经独立验算的最佳单解`;
     const lines: string[] = [
-      `# ${this.problem.title} — Meta-Evolve ${this.config.goal === "solution" ? "多核极限求解与共演化报告" : "自适应多岛算法演化报告"}`,
+      `# ${this.problem.title} — Meta-Evolve 多核求解与算法演化报告`,
       "",
-      `- **问题**: \`${this.problem.name}\`（${obj.direction} \`${obj.metric}\`）`,
+      `- **问题**: \`${this.problem.name}\`（最小化 \`${obj.metric}\`）`,
       `- **运行目标**: ${goalLabel}`,
       `- **运行目录**: \`${this.runDir}\``,
       `- **更新时间**: ${nowTimestamp()}`,
@@ -957,7 +1035,7 @@ export class IslandDB {
       `- **停止状态**: ${this.stoppedEarly ? `提前停止（${this.stopReason}）` : this.runCompleted ? `已完成（${this.stopReason || "已完成全部预算与收尾"}）` : this.synthesisCompleted ? "已完成全部阶段与收尾" : "进行中"}`,
       `- **Agent 后端**: \`${this.config.agentsSummary || this.config.defaultAgent}\`（Meta: \`${this.config.metaAgent}\`）`,
       `- **算法评测基准**: budget=\`${this.config.evalFullBudget}s\`, seeds=\`${this.config.evalSeeds}\`, 行数软/硬上限=\`${this.config.codeLineSoftLimit}/${this.config.codeLineHardLimit}\``,
-      `- **自演化资产**: 洞察笔记 \`knowledge/insights.md\` | 自建诊断 \`tools/diagnose.ts\` | 共享内核 \`shared/\` | 动态岛屿 \`islands.json\`${this.config.goal === "solution" ? " | 精英解池 `solutions/pool.json`" : ""}`,
+      `- **自演化资产**: 洞察笔记 \`knowledge/insights.md\` | 自建诊断 \`tools/diagnose.ts\` | 共享内核 \`shared/\` | 动态岛屿 \`islands.json\` | 精英解池 \`solutions/pool.json\``,
       "",
     ];
 
@@ -968,7 +1046,7 @@ export class IslandDB {
       readJsonIfExists<FoundrySummary>(path.join(this.runDir, "foundry", "foundry_stats.json"));
     if (poolState && poolState.bestObjective !== null && poolState.solutions.length > 0) {
       const bestSol = poolState.solutions[0];
-      const artName = this.problem.verifier.artifactFilename ?? "best_solution.txt";
+      const artName = path.basename(existingSolutionPath(path.join(this.runDir, "champion")));
       lines.push(
         "## 全局极致最优解战果（官方评分器独立验算）",
         "",
@@ -976,7 +1054,7 @@ export class IslandDB {
         `- **发现时刻**: 墙钟 \`${formatDurationSecs(bestSol.elapsedWallSecs)}\`（${bestSol.foundAt}）`,
         `- **产出算法**: \`${bestSol.sourceAlgorithmId}\`（${bestSol.sourceAlgorithmName}，方式=\`${bestSol.sourceMode}\`${bestSol.parentSolutionId ? `，热启动父解=\`${bestSol.parentSolutionId}\`` : ""}，seed=${bestSol.seed}）`,
         `- **冠军解文件**: \`${path.join(this.runDir, "champion", artName)}\``,
-        `- **解池规模与吞吐**: 在池 ${poolState.solutions.length}/${poolState.poolSize} 个不同盆地解 | 累计官方验算 ${poolState.totalEvaluated} 次、入池 ${poolState.totalAdmitted} 次`,
+        `- **解池规模与吞吐**: 在池 ${poolState.solutions.length}/${poolState.poolSize} 席，覆盖 ${new Set(poolState.solutions.map((s) => s.rootBasinId ?? s.id)).size} 个谱系根 | 累计官方验算 ${poolState.totalEvaluated} 次、入池 ${poolState.totalAdmitted} 次`,
         "",
       );
       if (Object.keys(bestSol.metrics).length > 0) {
@@ -1001,11 +1079,40 @@ export class IslandDB {
       }
     }
 
+    const trials = readTrials(this.runDir);
+    if (trials.length) {
+      lines.push(
+        "## 官方评测与工厂的合并贡献",
+        "",
+        "| 算法 | 用途 | 试次 | 严改父解 | 刷新纪录 | 用核秒 |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+      );
+      const rows = new Map<string, { runs: number; improved: number; records: number; cost: number }>();
+      for (const t of trials) {
+        const key = `${t.algorithmId} | ${t.mode}`;
+        const row = rows.get(key) ?? { runs: 0, improved: 0, records: 0, cost: 0 };
+        row.runs++;
+        row.records += Number(Boolean(t.newBest));
+        row.cost += t.wallSecs * (t.threads ?? 1);
+        if (t.parentObjective !== undefined && t.objective !== null && t.objective < t.parentObjective)
+          row.improved++;
+        rows.set(key, row);
+      }
+      for (const [key, r] of [...rows].sort((a, b) => b[1].records - a[1].records)) {
+        lines.push(`| ${key} | ${r.runs} | ${r.improved} | ${r.records} | ${r.cost.toFixed(1)} |`);
+      }
+      lines.push("");
+    }
+
     if (foundryStats && foundryStats.algorithms.length > 0) {
       lines.push(
-        "## 多核求解工厂（SolutionFoundry）算法贡献榜",
+        "## 求解工厂与各算法实测",
         "",
-        `- 累计求解任务：**${foundryStats.totalWorkersRuns}** 次 | 累计消耗 CPU：**${formatDurationSecs(foundryStats.totalCpuSecs)}** | 墙钟：**${formatDurationSecs(foundryStats.wallElapsedSecs)}**`,
+        `- 工厂任务：**${foundryStats.totalWorkersRuns}** 次 | 工厂累计用核时长：**${formatDurationSecs(foundryStats.totalCpuSecs)}** | 墙钟：**${formatDurationSecs(foundryStats.wallElapsedSecs)}**`,
+        "",
+        trials.length
+          ? "算法行汇总官方评测与工厂试次；上方工厂累计数只含后台任务。"
+          : "本运行保留当时的工厂统计。",
         "",
         "| 算法 ID | 名称 | 角色 | 主挡位 | 运行(冷/热) | 入池 | 热改父解 | 破纪录 | 独立最优 | 多时长实测曲线 | CPU 耗时 |",
         "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
@@ -1053,34 +1160,15 @@ export class IslandDB {
         deltaStr = `（相对基线 Δ=${sign}${diff.toFixed(3)}）`;
       }
       lines.push(
-        `- **全局冠军**: \`${champ.id}\`（\`${champ.agentName || "-"}\`）— **${champ.algorithmName || champ.islandSlug}** | ${this.formatBriefMetrics(champ)}${deltaStr}`,
+        `- **冷启动校准领先者**: \`${champ.id}\`（\`${champ.agentName || "-"}\`）— **${champ.algorithmName || champ.islandSlug}** | ${this.formatBriefMetrics(champ)}${deltaStr}`,
       );
     }
     lines.push("");
 
     // 全局排行榜
-    const showWarmCol = this.config.goal === "solution";
-    const hdr = [
-      "排名",
-      "ID",
-      "代",
-      "岛屿",
-      "行数",
-      "算法名称",
-      ...(showWarmCol ? ["热启动(Δ)"] : []),
-      ...disp.map((d) => d.label),
-    ];
-    const sep = [
-      "---:",
-      "---",
-      "---:",
-      "---",
-      "---:",
-      "---",
-      ...(showWarmCol ? ["---:"] : []),
-      ...disp.map(() => "---:"),
-    ];
-    lines.push("## 全局排行榜（Top 15）", "", `| ${hdr.join(" | ")} |`, `| ${sep.join(" | ")} |`);
+    const hdr = ["排名", "ID", "代", "岛屿", "行数", "算法名称", "热启动(Δ)", ...disp.map((d) => d.label)];
+    const sep = ["---:", "---", "---:", "---", "---:", "---", "---:", ...disp.map(() => "---:")];
+    lines.push("## 冷启动校准排名（Top 15）", "", `| ${hdr.join(" | ")} |`, `| ${sep.join(" | ")} |`);
     this.validIndividuals()
       .slice(0, 15)
       .forEach((ind, idx) => {
@@ -1088,13 +1176,11 @@ export class IslandDB {
           const s = formatMetricValue(ind.metrics[d.metric], d.fmt);
           return d.metric === obj.metric ? `**${s}**` : s;
         });
-        const warmCell = showWarmCol
-          ? [
-              typeof ind.warmObjective === "number"
-                ? `${ind.warmObjective}${typeof ind.warmDelta === "number" ? ` (${ind.warmDelta >= 0 ? "+" : ""}${ind.warmDelta})` : ""}`
-                : "-",
-            ]
-          : [];
+        const warmCell = [
+          typeof ind.warmObjective === "number"
+            ? `${ind.warmObjective}${typeof ind.warmDelta === "number" ? ` (${ind.warmDelta >= 0 ? "+" : ""}${ind.warmDelta})` : ""}`
+            : "-",
+        ];
         lines.push(
           `| ${idx + 1} | \`${ind.id}\` | ${ind.generation} | \`${ind.islandSlug}\` | ${ind.codeLines} | ${(ind.algorithmName || "-").slice(0, 36)} | ${[...warmCell, ...mvals].join(" | ")} |`,
         );
@@ -1113,7 +1199,7 @@ export class IslandDB {
       for (const f of front) {
         const ratio = f.metrics.throughput_ratio ?? this.computeThroughputRatio(f);
         lines.push(
-          `| \`${f.id}\` | ${f.generation} | \`${f.islandSlug}\` | ${formatMetricValue(f.primaryMetric, ".2f")} | ${f.codeLines} | ${formatMetricValue(f.metrics.seed_spread, "d")} | ${formatMetricValue(f.metrics.moves_per_sec, ",.0f")} | ${ratio > 0 ? `${ratio.toFixed(2)}x` : "-"} | ${f.algorithmName} |`,
+          `| \`${f.id}\` | ${f.generation} | \`${f.islandSlug}\` | ${formatMetricValue(f.primaryMetric, "g")} | ${f.codeLines} | ${formatMetricValue(f.metrics.seed_spread, "g")} | ${formatMetricValue(f.metrics.moves_per_sec, ",.0f")} | ${ratio > 0 ? `${ratio.toFixed(2)}x` : "-"} | ${f.algorithmName} |`,
         );
       }
       lines.push("");
@@ -1124,7 +1210,9 @@ export class IslandDB {
       lines.push(
         "## Meta-Director 元反思与自适应演化审计",
         "",
-        "| 代 | 主目标显著进步 | 配对种子胜场 | 帕累托扩展 | 新颖度 | 停滞连计 | 最终决策 | 决策说明 |",
+        "有开场快照的代次按单解纪录统计；早期运行保留当时采用的冷启判据。",
+        "",
+        "| 代 | 纪录进展（旧运行见说明） | 配对种子胜场 | 帕累托扩展 | 新颖度 | 停滞连计 | 最终决策 | 决策说明 |",
         "| ---: | --- | --- | --- | --- | ---: | --- | --- |",
       );
       for (const a of this.audits) {
@@ -1133,6 +1221,15 @@ export class IslandDB {
           `| G${a.generation} | ${a.primaryImproved ? "✅" : "—"} | ${pairStr} | ${a.paretoExpanded ? "✅" : "—"} | ${a.noveltyAssessment}(${a.noveltyScore.toFixed(2)}) | ${a.stagnantStreak} | \`${a.finalDecision}\` | ${a.reason.replace(/\s+/g, " ").slice(0, 90)} |`,
         );
       }
+      lines.push("");
+    }
+
+    const evidence = Object.values(this.individuals)
+      .filter((i) => i.role !== "baseline")
+      .map((ind) => [ind.id, this.evidenceSummary(ind)]);
+    if (evidence.some(([, text]) => text)) {
+      lines.push("## 机制消融与配对证据", "");
+      for (const [id, text] of evidence) if (text) lines.push(`- \`${id}\`　${text}`);
       lines.push("");
     }
 
@@ -1155,7 +1252,7 @@ export class IslandDB {
         for (const h of hist) {
           const rel = [...h.parentIds, ...h.migrantIds.map((m) => `M:${m}`)].join(",") || "-";
           const hyp = (h.hypothesis || h.error || "-").replace(/\s+/g, " ").slice(0, 80);
-          const pv = h.valid ? formatMetricValue(h.primaryMetric, ".2f") : "FAIL";
+          const pv = h.valid ? formatMetricValue(h.primaryMetric, "g") : "FAIL";
           lines.push(
             `| ${h.generation} | \`${h.id}\` | ${h.valid ? "✅" : "❌"} | ${h.codeLines} | ${pv} | \`${rel}\` | ${hyp} |`,
           );
@@ -1165,18 +1262,11 @@ export class IslandDB {
     }
 
     if (champ?.diagnosticsSummary) {
-      lines.push(
-        `## 冠军官方验证摘要（\`${champ.id}\`）`,
-        "",
-        "```text",
-        champ.diagnosticsSummary,
-        "```",
-        "",
-      );
+      lines.push(`## 冷启动校准摘要（\`${champ.id}\`）`, "", "```text", champ.diagnosticsSummary, "```", "");
     }
     if (champ?.customDiagnostics) {
       lines.push(
-        `## 冠军自建诊断工具解剖（\`tools/diagnose.ts\`）`,
+        `## 冷启动校准解的诊断（\`tools/diagnose.ts\`）`,
         "",
         "```text",
         champ.customDiagnostics,

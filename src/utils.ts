@@ -6,9 +6,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const ROOT_DIR = path.resolve(import.meta.dir, "..");
-export const PROBLEMS_DIR = path.join(ROOT_DIR, "problems");
-export const RESULTS_DIR = path.join(ROOT_DIR, "results");
+export const PACKAGE_DIR = path.resolve(import.meta.dir, "..");
+export const PROJECT_DIR = process.cwd();
+export const PROBLEMS_DIR = path.join(PROJECT_DIR, "problems");
+export const RESULTS_DIR = path.join(PROJECT_DIR, "results");
 
 export function nowTimestamp(): string {
   const d = new Date();
@@ -52,6 +53,7 @@ export function formatMetricValue(val: number | null | undefined, fmt = ".2f"): 
   if (val === null || val === undefined || !Number.isFinite(val)) return "-";
   if (fmt === "pct") return `${(val * 100).toFixed(1)}%`;
   if (fmt === ",.0f") return Math.round(val).toLocaleString("en-US");
+  if (fmt === "g") return String(Number(val.toPrecision(9)));
   if (fmt === "d") return String(Math.round(val));
   const m = fmt.match(/^\.(\d+)f$/);
   if (m) return val.toFixed(Number(m[1]));

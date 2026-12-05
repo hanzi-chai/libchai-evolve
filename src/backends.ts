@@ -3,13 +3,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type { AgentOutput, AgentPresetConfig, AgentsFileConfig, AgentTask } from "./types.ts";
 import {
   ensureDir,
   expandEnvMap,
   extractJsonObject,
-  ROOT_DIR,
+  PACKAGE_DIR,
+  PROJECT_DIR,
   readJsonIfExists,
   runSubprocess,
   Semaphore,
@@ -531,14 +533,10 @@ export class AgentRegistry {
   }
 
   static async load(configPath?: string): Promise<AgentRegistry> {
-    let resolved: string;
-    if (configPath) {
-      resolved = path.resolve(configPath);
-    } else if (fs.existsSync(path.join(ROOT_DIR, "agents.ts"))) {
-      resolved = path.join(ROOT_DIR, "agents.ts");
-    } else {
-      resolved = path.join(ROOT_DIR, "agents.json");
-    }
+    const localPaths = ["agents.ts", "agents.json"].map((name) => path.join(PROJECT_DIR, name));
+    const resolved = configPath
+      ? path.resolve(configPath)
+      : (localPaths.find((file) => fs.existsSync(file)) ?? path.join(PACKAGE_DIR, "agents.json"));
     if (!fs.existsSync(resolved)) {
       throw new Error(`Agent config file not found: ${resolved}`);
     }
@@ -632,4 +630,67 @@ export class CLIBatchRunner {
       ),
     );
   }
+}
+
+/** 外部工作流只运行 Agent，阶段规划、核预算与验算仍由同一个引擎负责。 */
+export function workflowRegistry(timeoutScale: number): { registry: AgentRegistry; close: () => void } {
+  const lines = createInterface({ input: process.stdin });
+  type Reply = { taskId: string; ok: boolean; data?: Record<string, unknown>; error?: string };
+  const pending = new Map<string, (reply: Reply) => void>();
+  const send = (event: object) => process.stdout.write(JSON.stringify(event) + "\n");
+  let closing = false;
+  lines.on("line", (line) => {
+    try {
+      const reply: Reply = JSON.parse(line);
+      pending.get(reply.taskId)?.(reply);
+    } catch {
+      console.error("外部工作流返回了无效 JSON。");
+    }
+  });
+  lines.on("close", () => {
+    if (!closing) {
+      console.error("外部工作流已断开。");
+      process.exit(1);
+    }
+  });
+  const backend: AgentBackend = {
+    name: "antigravity",
+    backendType: "antigravity",
+    needsInlineJsonInstructions: false,
+    timeoutScale: Number.isFinite(timeoutScale) && timeoutScale > 0 ? timeoutScale : 1,
+    checkHealth: () => ({ ok: true, message: "外部工作流已接入" }),
+    async run(task, signal) {
+      const started = Date.now();
+      const { taskId, role, promptPath, resultFile, schema, agentName } = task;
+      const abort = () => {
+        send({ type: "cancel", taskId });
+        pending.get(taskId)?.({ taskId, ok: false, error: "任务到达截止时间" });
+      };
+      const wait = new Promise<Reply>((resolve) => pending.set(taskId, resolve));
+      try {
+        send({ type: "task", taskId, role, promptPath, resultFile, schema, agentName });
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+        const reply = await wait;
+        if (reply.ok && reply.data) writeJsonAtomic(resultFile, reply.data);
+        return {
+          ok: reply.ok,
+          agentName,
+          data: reply.data ?? {},
+          error: reply.error ?? "",
+          elapsedSecs: (Date.now() - started) / 1000,
+        };
+      } finally {
+        signal?.removeEventListener("abort", abort);
+        pending.delete(taskId);
+      }
+    },
+  };
+  return {
+    registry: new AgentRegistry("antigravity", { antigravity: backend }, "外部工作流"),
+    close: () => {
+      closing = true;
+      lines.close();
+    },
+  };
 }

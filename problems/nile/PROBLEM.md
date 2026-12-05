@@ -33,8 +33,7 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 
 ### 输出解文件（写入 `--output` 指定路径，UTF-8）
 
-- TSV 格式，每行 `<动态字根>\t<a-z>`；
-- 必须包含且仅包含 `动态字根.txt` 中的全部动态字根（不重复、不遗漏、不得包含固定字根或未知字根），键位为小写字母 `a..z`。
+顶层为 JSON 数组。按 `动态字根.txt` 的行顺序输出键位，每个动态字根对应一个 `a..z` 的小写字母字符串。数组长度必须与动态字根数相同。
 
 ---
 
@@ -44,7 +43,7 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 - **统一命令行协议**：框架编译 `solver.rs` 后，按以下参数调用生成的可执行文件：
 
   ```bash
-  <solver> --data-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <mapping.txt> [--meta <meta.json>] [--init <init_mapping.txt>]
+  <solver> --data-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <solution.json> [--meta <meta.json>] [--init <init_solution.json>]
   ```
 
   - `--output`（必填）：写出最终动态字根映射文件。
@@ -64,4 +63,4 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
     其中 `trajectory` 为 `[经过秒数, 当前最优总选重]` 数组；若提供了 `reported_objective`，框架会自动核验其与官方独立验算值完全一致。
 
 - **时间预算**：单次运行时间预算由 `--time-budget` 给定（正式验收为 **60 秒**，多随机种子取均值），以框架外部墙钟计时与硬超时强杀为唯一权威裁判。
-- **独立客观评分与验证**：框架（`bun src/cli.ts verify nile --algorithm <solver.rs>`）负责临时目录隔离编译、按指定种子与单核预算运行；随后调用本问题只读评分模块 [score.ts](./score.ts) 核验解文件约束并从原始 `拆分表.txt` 独立重算精确选重数 $J(\phi)$。也可使用 `bun src/cli.ts score nile <mapping.txt>` 单独验算任意映射文件。
+- **独立客观评分与验证**：框架（`bun src/cli.ts verify nile --algorithm <solver.rs>`）负责临时目录隔离编译、按指定种子与单核预算运行；随后调用本问题只读评分模块 [score.ts](./score.ts) 核验解文件约束并从原始 `拆分表.txt` 独立重算精确选重数 $J(\phi)$。也可使用 `bun src/cli.ts score nile <solution.json>` 单独验算任意映射文件。

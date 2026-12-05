@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { SOLUTION_FILENAME } from "./solution.ts";
 import { runSubprocess } from "./utils.ts";
 
 export interface SolverMeta {
@@ -142,15 +143,13 @@ export async function runRustSolverSeed(opts: {
   seed: number;
   threads?: number;
   workDir: string;
-  outputFilename?: string;
   initSolutionPath?: string;
   initMatePath?: string;
   initDirPath?: string;
-  extraArgs?: string[];
   signal?: AbortSignal;
 }): Promise<SeedRunResult> {
   const threads = opts.threads ?? 1;
-  const outputPath = path.join(opts.workDir, opts.outputFilename ?? `solution_seed_${opts.seed}.txt`);
+  const outputPath = path.join(opts.workDir, SOLUTION_FILENAME);
   const metaPath = path.join(opts.workDir, `meta_seed_${opts.seed}.json`);
   const hardTimeoutSecs = opts.timeBudget + 3.0;
 
@@ -170,7 +169,6 @@ export async function runRustSolverSeed(opts: {
     ...(opts.initSolutionPath ? ["--init", opts.initSolutionPath] : []),
     ...(opts.initMatePath ? ["--init-mate", opts.initMatePath] : []),
     ...(opts.initDirPath ? ["--init-dir", opts.initDirPath] : []),
-    ...(opts.extraArgs ?? []),
   ];
 
   const t0 = performance.now();
