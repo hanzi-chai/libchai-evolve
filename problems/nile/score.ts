@@ -92,9 +92,8 @@ export default function evaluate(solution: Solution): SolutionScoreResult {
 
   return {
     valid: true,
-    objective: totalCollisions,
+    objectives: { total_collisions: totalCollisions },
     metrics: {
-      total_collisions: totalCollisions,
       len2_collisions: len2Collisions,
       len3_collisions: len3Collisions,
       unique_codes: codeCounts.size,

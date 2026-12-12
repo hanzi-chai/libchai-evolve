@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseTargets } from "./objectives.ts";
 import type { EvaluateSolution, ProblemConfig } from "./types.ts";
 import { PACKAGE_DIR, PROBLEMS_DIR } from "./utils.ts";
 
@@ -47,6 +48,8 @@ export function renderSelfTestCommand(
     "--threads",
     "1",
   ];
+  if (problem.targets.length)
+    args.push("--targets", problem.targets.map((t) => `${t.metric}:${t.direction}=${t.reference}`).join(","));
   if (initSolutionPath) args.push("--init", initSolutionPath);
   return args.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
 }
@@ -58,7 +61,7 @@ function isProblemDir(dir: string): boolean {
   );
 }
 
-export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
+export async function loadProblem(problemRef: string, targetSpec?: string): Promise<ProblemConfig> {
   const directories = [path.resolve(problemRef)];
   if (path.basename(problemRef) === problemRef) directories.push(path.join(PROBLEMS_DIR, problemRef));
   const dir = directories.find(isProblemDir);
@@ -88,17 +91,7 @@ export async function loadProblem(problemRef: string): Promise<ProblemConfig> {
     dataDir: path.join(dir, "data"),
     candidateFilename: "solver.rs",
     evaluate,
-    objective: {
-      metric: "mean_objective",
-      tieBreakers: ["worst_objective", "best_objective", "code_lines"],
-      displayMetrics: [
-        { metric: "mean_objective", label: "平均目标值", fmt: "g" },
-        { metric: "best_objective", label: "最优", fmt: "g" },
-        { metric: "worst_objective", label: "最差", fmt: "g" },
-        { metric: "seed_spread", label: "极差", fmt: "g" },
-        { metric: "moves_per_sec", label: "吞吐(步/秒)", fmt: ",.0f" },
-      ],
-    },
+    targets: targetSpec === undefined ? [] : parseTargets(targetSpec),
   };
 }
 
@@ -108,5 +101,5 @@ export async function listProblems(): Promise<ProblemConfig[]> {
     .readdirSync(PROBLEMS_DIR)
     .sort()
     .map((entry) => path.join(PROBLEMS_DIR, entry));
-  return Promise.all(dirs.filter(isProblemDir).map(loadProblem));
+  return Promise.all(dirs.filter(isProblemDir).map((dir) => loadProblem(dir)));
 }

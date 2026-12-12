@@ -20,7 +20,7 @@ import { formatBudgetLevel, formatDurationSecs, secsToNearestBudgetLevel } from 
 export interface SolutionLiveContext {
   poolSummary: string;
   bestSolutionPath?: string;
-  bestObjective?: number | null;
+  representativeObjectives?: Record<string, number>;
   bestSolutionDiag?: string;
   foundryStats?: string;
   remainingWallSecs?: number;
@@ -79,15 +79,11 @@ export const AGENT_OUTPUT_SCHEMA: Record<string, unknown> = {
       items: { type: "string" },
       description: "2-5 条具体机制或消融删减（中文）",
     },
-    self_test_metric: { type: "number", description: "自测观测主指标均值" },
-    parent_self_test_metric: {
-      type: "number",
-      description: "可选，同预算父代自测均值（未测填 -1）",
-    },
+    warm_start_id: { type: "string", description: "希望精修的实测前沿 ID，留空由框架抽样" },
     notes: { type: "string", description: "关键观察或下代建议（中文）" },
     ablations: {
       type: "array",
-      description: "确实执行的配对消融，每一行记录一个种子。有相同初解时填写其 ID。",
+      description: "确实执行的配对消融，每一行记录一个种子的一项目标。有相同初解时填写其 ID。",
       items: {
         type: "object",
         properties: {
@@ -97,8 +93,9 @@ export const AGENT_OUTPUT_SCHEMA: Record<string, unknown> = {
           seed: { type: "integer" },
           budgetSecs: { type: "number" },
           initId: { type: "string" },
-          controlObjective: { type: "number" },
-          variantObjective: { type: "number" },
+          metric: { type: "string", description: "objectives 中的指标名" },
+          controlValue: { type: "number" },
+          variantValue: { type: "number" },
         },
         required: [
           "hypothesis",
@@ -106,14 +103,15 @@ export const AGENT_OUTPUT_SCHEMA: Record<string, unknown> = {
           "variant",
           "seed",
           "budgetSecs",
-          "controlObjective",
-          "variantObjective",
+          "metric",
+          "controlValue",
+          "variantValue",
         ],
         additionalProperties: false,
       },
     },
   },
-  required: ["candidate_path", "algorithm_name", "hypothesis", "key_mechanisms", "self_test_metric"],
+  required: ["candidate_path", "algorithm_name", "hypothesis", "key_mechanisms"],
   additionalProperties: false,
 };
 
@@ -210,9 +208,15 @@ ${JSON.stringify(schema, null, 2)}
 
 /** 生成简洁的实时倒计时工具指引 */
 function evidenceScope(db: IslandDB): string {
-  return !db.config.importRuns?.length && !db.config.baselineOverride
-    ? `本次从零开始。算法与实验证据仅从问题的只读定义、数据和本次运行目录 \`${db.runDir}\` 取得。禁止查看其他 results 运行，以及相邻主仓库的实现或历史解。框架 CLI 可用于运行和评测。\n`
-    : "";
+  const goals = db.problem.targets.length
+    ? JSON.stringify(db.problem.targets)
+    : "评分器 objectives 中的全部指标，逐项最小化";
+  return (
+    `框架提供 serde_json 和带 derive 的 serde，单文件 Rust 求解器可直接导入。\n本次目标及软参考值：${goals}。按支配关系保存实际解；参考值仅表示期望量级，自主决定探索方向及折中。\n` +
+    (!db.config.importRuns?.length && !db.config.baselineOverride
+      ? `本次从零开始。算法与实验证据仅从问题的只读定义、数据和本次运行目录 \`${db.runDir}\` 取得。禁止查看其他 results 运行，以及相邻主仓库的实现或历史解。框架 CLI 可用于运行和评测。\n`
+      : "")
+  );
 }
 
 function formatLiveClockSection(checkTimeCmd?: string, stageBudgetSecs?: number): string {
@@ -222,7 +226,7 @@ function formatLiveClockSection(checkTimeCmd?: string, stageBudgetSecs?: number)
     parts.push(`本阶段上限约 **${formatDurationSecs(stageBudgetSecs)}**（请预留收尾时间提交结果）。`);
   }
   if (checkTimeCmd) {
-    parts.push(`随时可用 \`${checkTimeCmd}\` 查看实时剩余时间与最新全局最优解。`);
+    parts.push(`随时可用 \`${checkTimeCmd}\` 查看实时剩余时间与最新实测前沿。`);
   }
   return `\n## 节奏与倒计时\n- ${parts.join(" ")}\n`;
 }
@@ -250,7 +254,7 @@ export function buildScoutPrompt(opts: {
   const problem = db.problem;
   const contextMd = describeProblemFiles(problem);
 
-  const goalLine = `\n- **终极目标**：总资源 **${db.config.cores} 核 × ${db.config.wallBudgetSecs ? formatDurationSecs(db.config.wallBudgetSecs) : "限定墙钟"}**，前台多岛演化求解器、后台多核工厂在精英解池上冷/热启动混跑，追求经官方验算的极致单点最优解。规划的 **${db.config.numIslands} 个岛** 应兼顾冷启动新盆地发现与 \`--init\` 深水精修/跨盆地重组。`;
+  const goalLine = `\n- **终极目标**：总资源 **${db.config.cores} 核 × ${db.config.wallBudgetSecs ? formatDurationSecs(db.config.wallBudgetSecs) : "限定墙钟"}**，前台多岛演化求解器、后台多核工厂在精英解池上冷/热启动混跑，探索经官方验算的目标向量前沿。规划的 **${db.config.numIslands} 个岛** 应兼顾冷启动新盆地发现与 \`--init\` 深水精修/跨盆地重组。`;
   const retrySection = retryHint
     ? `\n## ⚠️ 上轮补齐重试\n- 缺失项：${retryHint}\n- 请直接复用已落盘的产物（若 \`${db.diagnoseToolPath}\` 已存在且可用则无需重写），优先补齐缺失文件并立刻写入最终 JSON \`${resultFile}\`。\n`
     : "";
@@ -299,7 +303,7 @@ export function buildBootstrapPrompt(opts: {
   const firstSeed = SELF_TEST_SEEDS.split(",")[0];
   const selfTestCmd = renderSelfTestCommand(problem, candidatePath, quickLevel, firstSeed);
 
-  const warmReq = `\n- **热启动协议（必填）**：支持可选 \`--init <解文件>\` 加载初始解精修（输出不差于初始解）；可选支持 \`--init-mate <文件>\` / \`--init-dir <目录>\`。本基线通过后将立即启动后台 ${db.config.cores} 核解池工厂。`;
+  const warmReq = `\n- **热启动协议（必填）**：支持可选 \`--init <解文件>\` 加载初始解精修（可探索与起点互有取舍的新解）；可选支持 \`--init-mate <文件>\` / \`--init-dir <目录>\`。本基线通过后将立即启动后台 ${db.config.cores} 核解池工厂。`;
   const retrySection = retryHint
     ? `\n## ⚠️ 上轮失败重试（请直接最小修复，勿整份重写）\n- 失败原因：${retryHint}\n- 若 \`${candidatePath}\` 已存在，请直接定位并修补该缺陷，跑通自测后立刻提交 JSON。\n`
     : "";
@@ -314,7 +318,7 @@ ${contextMd}
 
 ## 硬边界与验收
 - **唯一可写目标**：\`${candidatePath}\`（严禁改动 \`${problem.problemDir}\`）。
-- **求解器协议**：用 Rust 标准库实现单文件程序。接受 \`--data-dir <dir>\`、\`--time-budget <秒>\`、\`--seed <u64>\`、\`--threads 1\`、\`--output <文件>\` 和 \`--meta <文件>\`。按问题说明写出 UTF-8 JSON 解，并在预算内结束进程。
+- **求解器协议**：编写单文件 Rust 程序，可直接使用 serde_json 和 serde 派生宏。接受 \`--data-dir <dir>\`、\`--time-budget <秒>\`、\`--seed <u64>\`、\`--threads 1\`、\`--output <文件>\` 和 \`--meta <文件>\`。按问题说明写出 UTF-8 JSON 解，并在预算内结束进程。
 - **诚实遥测（\`--meta\`）**：\`moves_evaluated\` 严格计数候选解/邻域步评估次数（勿累加内层约束循环），同步上报 \`iterations\` 与 \`trajectory\`。${warmReq}
 - **验证命令**（\`verify --time-budget\` 按以 1 分钟为零点的 2 进制对数 \`k\` 指定，\`60*2^k\` 秒：\`-3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m\`，支持逗号分隔多时长如 \`-3,-2,-1\`）：
 \`\`\`bash
@@ -354,7 +358,7 @@ export function buildIslandPrompt(opts: {
     checkTimeCmd,
   } = opts;
   const problem = db.problem;
-  const obj = problem.objective;
+
   const cfg = db.config;
 
   const contextMd = describeProblemFiles(problem);
@@ -372,7 +376,7 @@ ${solutionContext.poolSummary}${
     : ""
 }${
   solutionContext.bestSolutionDiag
-    ? `\n- **当前历史最优解解剖**：\n\`\`\`text\n${solutionContext.bestSolutionDiag.slice(0, 1500)}\n\`\`\``
+    ? `\n- **当前前沿代表解解剖**：\n\`\`\`text\n${solutionContext.bestSolutionDiag.slice(0, 1500)}\n\`\`\``
     : ""
 }\n`
     : "";
@@ -415,7 +419,7 @@ ${parent.diagnosticsSummary}
 
   let modeDirective: string;
   if (spec.mode === "breaker") {
-    modeDirective = `**深水破壁（Breaker）**：直击当前最优解（${solutionContext?.bestObjective ?? "-"}）的残余结构瓶颈，重点打造强力 \`--init\` 破壁算子以在短/中程时间内压破当前纪录（同时保持冷启动可用）。`;
+    modeDirective = `**深水破壁（Breaker）**：直击当前前沿代表解（${JSON.stringify(solutionContext?.representativeObjectives ?? {})}）的残余结构瓶颈，重点打造强力 \`--init\` 破壁算子以在短/中程时间内压破当前纪录（同时保持冷启动可用）。`;
   } else if (spec.mode === "refine") {
     modeDirective = `**热启动精修（Refine）**：主攻 \`--init\` / \`--init-mate\` / \`--init-dir\` 精英池深水精修与跨盆地重组，产出更高上限的后台多核刷解主力。`;
   } else if (spec.mode === "simplify") {
@@ -453,7 +457,7 @@ ${parent.diagnosticsSummary}
 
   return `岛 ${spec.idx}：${spec.title} — 第 ${generation} 代（${spec.mode ?? "explore"}）
 
-目标是预算内获得官方验算的最佳单解。冷启动均值 \`${obj.metric}\` 用于校准独立探索能力。在相同初解、种子和预算下验证本代机制，结果填入 ablations。
+目标是在预算内扩展实测非支配前沿。各维冷启动均值 \`objectives\` 用于校准独立探索能力。在相同初解、种子和预算下验证本代机制，结果填入 ablations。
 - 基线（${cfg.evalFullBudget}s）：${baseline?.valid ? db.formatBriefMetrics(baseline) : "暂无"} | 冷启校准参考：${gbest?.valid ? `\`${gbest.id}\` (${db.formatBriefMetrics(gbest)})` : "暂无"}
 ${evidenceScope(db)}${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}
 ## 参考文件（按需直接读取完整内容）
@@ -507,25 +511,24 @@ export function buildMetaDirectorPrompt(opts: {
     checkTimeCmd,
   } = opts;
   const cfg = db.config;
-  const obj = db.problem.objective;
 
-  const genInds = Object.values(db.individuals)
-    .filter((i) => i.generation === generation)
-    .sort((a, b) => db.compareIndividuals(a, b));
+  const genInds = db.rankIndividuals(
+    Object.values(db.individuals).filter((i) => i.generation === generation),
+  );
   const genSummaryMd = genInds
     .map((ind) => {
       const evidence = db.evidenceSummary(ind);
       const seedsTxt = Object.entries(ind.seedScores)
-        .map(([k, v]) => `${k}:${v}`)
+        .map(([k, v]) => `${k}:${JSON.stringify(v)}`)
         .join(", ");
       const mps = ind.metrics.moves_per_sec ?? 0;
       const ips = ind.metrics.iters_per_sec ?? 0;
       const mpi = ind.metrics.moves_per_iter ?? 0;
       const iterPart = ips > 0 ? ` | iters/s=${Math.round(ips).toLocaleString("en-US")} (m/i=${mpi}x)` : "";
       const diagPath = path.join(path.dirname(ind.codePath), "custom_diagnose.txt");
-      const warn = ind.telemetryWarning ? ` | ⚠️遥测:${ind.telemetryWarning}` : "";
+
       const sameSrcWarn = ind.unchangedFromParent ? " | ⚠️与父代源码逐字节一致(零改动)" : "";
-      return `- **\`${ind.id}\`**（岛 ${ind.islandIdx} \`${ind.islandSlug}\` | ${ind.valid ? `${ind.codeLines}行` : "FAIL"} | 吞吐=${mps > 0 ? `${Math.round(mps).toLocaleString("en-US")}/s` : "-"}${iterPart}${warn}${sameSrcWarn}）
+      return `- **\`${ind.id}\`**（岛 ${ind.islandIdx} \`${ind.islandSlug}\` | ${ind.valid ? `${ind.codeLines}行` : "FAIL"} | 吞吐=${mps > 0 ? `${Math.round(mps).toLocaleString("en-US")}/s` : "-"}${iterPart}${sameSrcWarn}）
   指标：${db.formatBriefMetrics(ind)}${seedsTxt ? ` [${seedsTxt}]` : ""} | 源码：\`${ind.codePath}\`${fs.existsSync(diagPath) ? ` | 诊断：\`${diagPath}\`` : ""}${evidence ? "\n  配对证据：" + evidence : ""}${ind.algorithmName || ind.hypothesis ? `\n  说明：${ind.algorithmName || "-"} — ${(ind.hypothesis || ind.error).slice(0, 140)}` : ind.error ? `\n  错误：${ind.error.slice(0, 140)}` : ""}`;
     })
     .join("\n");
@@ -568,7 +571,7 @@ export function buildMetaDirectorPrompt(opts: {
 ${solutionContext.poolSummary}
 ${solutionContext.foundryStats ? `\n${solutionContext.foundryStats}` : ""}${
   solutionContext.bestSolutionDiag
-    ? `\n### 当前最优解解剖\n\`\`\`text\n${solutionContext.bestSolutionDiag.slice(0, 1600)}\n\`\`\``
+    ? `\n### 当前前沿代表解解剖\n\`\`\`text\n${solutionContext.bestSolutionDiag.slice(0, 1600)}\n\`\`\``
     : ""
 }\n`
     : "";
@@ -583,8 +586,8 @@ ${solutionContext.foundryStats ? `\n${solutionContext.foundryStats}` : ""}${
 
 你是研究主管（Meta-Director），不写求解器，负责提炼规律并动态调度下一代 **${db.specs.length} 个正交岛屿**。
 ${evidenceScope(db)}${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}
-## 第 ${generation} 代客观审计（最小化 \`${obj.metric}\`）
-- 单解纪录：${progress.prevBestPrimary ?? "-"} → ${progress.newBestPrimary ?? "-"} | 刷新纪录：${progress.primaryImproved ? "✅" : "❌"}；独立留出配对胜场 ${progress.pairedSeedWins}/${progress.pairedSeedTotal}| 帕累托扩展：${progress.paretoExpanded ? `✅ (${progress.newParetoIds.join(",")})` : "❌"}
+## 第 ${generation} 代客观审计（按目标向量比较）
+- 解前沿扩展：${progress.primaryImproved ? "✅" : "❌"}；独立留出配对胜场 ${progress.pairedSeedWins}/${progress.pairedSeedTotal}| 帕累托扩展：${progress.paretoExpanded ? `✅ (${progress.newParetoIds.join(",")})` : "❌"}
 - ${stateHint}
 ${homogeneityLine ? `- ${homogeneityLine}` : ""}
 ${solutionAuditMd}
@@ -599,9 +602,9 @@ ${activeIslandsMd}
 ${backlogMd}${importedBlock}
 
 ## 优先级与权限（仅限 \`${db.runDir}\`，严禁触碰 \`${db.problem.problemDir}\`）
-1. **必做 ① — 更新 \`${db.insightsPath}\`**（精炼中文）：提炼本代新规律、已证伪教训、真实效率/膨胀问题与当前最优解破壁点（注意核对 \`iters/s\` 与 \`m/i\` 防遥测失真）。
+1. **必做 ① — 更新 \`${db.insightsPath}\`**（精炼中文）：提炼本代新规律、已证伪教训、真实效率/膨胀问题与当前前沿代表解破壁点（注意核对 \`iters/s\` 与 \`m/i\` 防遥测失真）。
 2. **必做 ② — 规划下代 \`next_islands\`**：
-   - 沿用旧岛时只需填 \`idx\`、\`action\` 及简短 \`mission\`（其余字段可省略自动沿用）；超 ${cfg.codeLineSoftLimit} 行的臃肿岛可指派 \`assign_simplify\`；结合当前最优解瓶颈合理分配 \`assign_breaker\` / \`assign_refine\`，并保留至少 1 岛冷启动探新盆地；勿设脱离策略的“纯性能优化岛”。
+   - 沿用旧岛时只需填 \`idx\`、\`action\` 及简短 \`mission\`（其余字段可省略自动沿用）；超 ${cfg.codeLineSoftLimit} 行的臃肿岛可指派 \`assign_simplify\`；结合当前前沿代表解瓶颈合理分配 \`assign_breaker\` / \`assign_refine\`，并保留至少 1 岛冷启动探新盆地；勿设脱离策略的“纯性能优化岛”。
    - **防超时建议**：完成 \`insights.md\` 并定好下代决策后，立即先将最终 JSON 写入 \`${resultFile}\`，再决定是否做下面的可选项！
 3. **按需可选（仅在确有必要且剩余时间 > 45% 时执行）**：升级 \`${db.diagnoseToolPath}\`（需 \`bun\` 试跑确认无错）或提炼共享参考到 \`${db.sharedDir}\`。
 
@@ -624,7 +627,7 @@ export function buildSynthesisPrompt(opts: {
   const { db, synth, candidatePath, resultFile, donors, solutionContext, stageBudgetSecs, checkTimeCmd } =
     opts;
   const problem = db.problem;
-  const obj = problem.objective;
+
   const cfg = db.config;
 
   const donorsMd = donors
@@ -651,9 +654,9 @@ export function buildSynthesisPrompt(opts: {
 
   return `${synth.title}
 
-最终跨岛融合重铸：超越当前冠军（${gbest?.valid ? db.formatBriefMetrics(gbest) : "基线"}），在 \`${obj.metric}\`、吞吐与代码紧凑度上达到最佳统一。
+最终跨岛融合重铸：超越当前冠军（${gbest?.valid ? db.formatBriefMetrics(gbest) : "基线"}），在参考点附近探索值得保留的折中。
 - **使命**：${synth.mission}
-${solutionContext ? `- **冲刺背景**：当前最优解 **\`${solutionContext.bestObjective ?? "-"}\`** | 剩余 \`${solutionContext.remainingWallSecs !== undefined ? formatDurationSecs(solutionContext.remainingWallSecs) : "-"}\`，融合结果将立刻投入 ${solutionContext.cores ?? cfg.cores} 核全核冲刺（务必支持 \`--init\`）。` : ""}
+${solutionContext ? `- **冲刺背景**：当前前沿代表解 **\`${JSON.stringify(solutionContext.representativeObjectives ?? {})}\`** | 剩余 \`${solutionContext.remainingWallSecs !== undefined ? formatDurationSecs(solutionContext.remainingWallSecs) : "-"}\`，融合结果将立刻投入 ${solutionContext.cores ?? cfg.cores} 核全核冲刺（务必支持 \`--init\`）。` : ""}
 ${evidenceScope(db)}${formatLiveClockSection(checkTimeCmd, stageBudgetSecs)}
 ## 参考文件与供体
 ${describeProblemFiles(problem)}

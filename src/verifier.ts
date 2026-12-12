@@ -1,24 +1,24 @@
 /**
  * 框架级客观算法验证引擎：
  * - 统一承担「合规策略检查 -> 编译隔离 -> 多种子单核运行 -> 调用问题纯评分器验解 -> 自报值一致性核验 -> 统计聚合与摘要渲染」；
- * - 问题目录本身只需提供纯粹的 `score.ts`（给定一个解，核验约束并计算主目标及附加统计量），不再编写任何运行与编排样板。
+ * - 问题目录本身只需提供纯粹的 `score.ts`（给定一个解，核验约束并计算目标向量及附加统计量），不再编写任何运行与编排样板。
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { IslandDB } from "./archive.ts";
+import { dominance, equalObjectives, frontier, meanObjectives, type Objectives } from "./objectives.ts";
 import { checkCandidatePolicy, SELF_TEST_SEEDS } from "./problem.ts";
-import { compileRustSolver, runRustSolverSeed, type SolverMeta } from "./rust-runner.ts";
+import { type CompileResult, compileRustSolver, runRustSolverSeed, type SolverMeta } from "./rust-runner.ts";
 import { SOLUTION_FILENAME, scoreSolutionFile } from "./solution.ts";
-import { computeSolutionFileDistance, type SolutionPool } from "./solution-pool.ts";
+import type { SolutionPool } from "./solution-pool.ts";
 import { appendTrial, type TrialRecord, withSolverCores } from "./trials.ts";
-import type { EvalReport, Individual, ProblemConfig } from "./types.ts";
+import type { EvalReport, Individual, ProblemConfig, SeedEvaluation, TelemetryDiagnostic } from "./types.ts";
 import {
   budgetLevelToSecs,
   ensureDir,
   formatBudgetLevel,
-  formatMetricValue,
   RESULTS_DIR,
   runSubprocess,
   Semaphore,
@@ -38,23 +38,10 @@ interface Experiment {
   algorithmName: string;
   pool?: SolutionPool;
   startedAtMs?: number;
-  referenceObjective?: number;
+
   mateId?: string;
   kind?: string;
   log?: (message: string) => void;
-}
-
-export interface TelemetryDiagnostic {
-  solveElapsedSecs: number;
-  iterations: number;
-  itersPerSec: number;
-  movesEvaluated: number;
-  movesPerSec: number;
-  movesPerIter: number;
-  telemetryWarning?: string;
-  lastImprovementSecs: number;
-  stagnantFraction: number;
-  trajectorySample: Array<[number, number]>;
 }
 
 /** 从 SolverMeta 提取标准化的吞吐、外层迭代速率、停滞率及遥测口径异常自检。 */
@@ -112,137 +99,49 @@ export function formatVerificationSummary(problem: ProblemConfig, report: EvalRe
     return `[验证失败 - ${report.stage ?? "unknown"}]\n错误：${report.error ?? "未知错误"}\n`;
   }
 
-  const seedScores = (report.seed_scores ?? {}) as Record<string, number>;
-  const seedList = Object.entries(seedScores)
-    .map(([s, v]) => `${s}:${v}`)
-    .join(", ");
+  return [
+    `=== ${problem.title} 官方验证 ===`,
+    `主预算各维均值 ${JSON.stringify(report.objectives)}`,
+    ...(report.runs ?? []).map(
+      (r) => `种子 ${r.seed}　${formatBudgetLevel(r.level)}　${r.mode}　${JSON.stringify(r.objectives)}`,
+    ),
+    `前沿 ${report.frontier?.length ?? 0} 个向量`,
+  ].join("\n");
+}
 
-  const metrics = report.metrics ?? {};
-  const primaryDisp = problem.objective.displayMetrics.find((d) => d.metric === problem.objective.metric);
-  const primaryLabel = primaryDisp?.label ?? problem.objective.metric;
-  const meanVal = formatMetricValue(metrics.mean_objective, "g");
-  const bestVal = formatMetricValue(metrics.best_objective, "g");
-  const worstVal = formatMetricValue(metrics.worst_objective, "g");
-  const spreadVal = formatMetricValue(metrics.seed_spread, "g");
+interface CompileOptions {
+  problem: ProblemConfig;
+  candidatePath: string;
+  checkPolicy?: boolean;
+  allowMultithread?: boolean;
+  frameworkHardLineLimit?: number;
+  signal?: AbortSignal;
+}
 
-  const budgetLabel =
-    typeof report.budget_level === "number" && Number.isFinite(report.budget_level)
-      ? formatBudgetLevel(report.budget_level)
-      : `${report.time_budget_secs}s`;
-  const lines = [
-    `=== ${problem.title} 官方客观验证摘要 ===`,
-    `预算: ${budgetLabel} | 线程: ${report.threads} | 编译: ${report.compile_secs}s | 分种子: [${seedList}]`,
-    `${primaryLabel}: 均值=${meanVal} | 最优=${bestVal} | 最差=${worstVal} | 极差=${spreadVal}`,
-  ];
-
-  // 展示其余自定义附加指标（排除已展示的均值/最优/最差/极差与遥测项）
-  const skipSet = new Set<string>([
-    problem.objective.metric,
-    "mean_objective",
-    "best_objective",
-    "worst_objective",
-    "seed_spread",
-    "moves_per_sec",
-    "stagnant_fraction",
-    "code_lines",
-  ]);
-  const extraPairs: string[] = [];
-  for (const dm of problem.objective.displayMetrics) {
-    if (skipSet.has(dm.metric)) continue;
-    if (metrics[dm.metric] !== undefined) {
-      extraPairs.push(`${dm.label}=${formatMetricValue(metrics[dm.metric], dm.fmt)}`);
-      skipSet.add(dm.metric);
-    }
+async function withCompiledSolver<T>(
+  opts: CompileOptions,
+  failure: (stage: string, error: string, compileSecs?: number) => T,
+  work: (binPath: string, workDir: string, compiled: CompileResult) => Promise<T>,
+): Promise<T> {
+  if (opts.checkPolicy !== false) {
+    const error = checkCandidatePolicy(opts.candidatePath, opts.frameworkHardLineLimit, {
+      allowMultithread: opts.allowMultithread,
+    });
+    if (error) return failure("policy", error);
   }
-  const bestRun = report.best_run_diagnostics as Record<string, unknown> | undefined;
-  const bestMetrics = (bestRun?.metrics ?? {}) as Record<string, number>;
-  for (const [k, v] of Object.entries(bestMetrics)) {
-    if (skipSet.has(k) || !Number.isFinite(v)) continue;
-    extraPairs.push(`${k}=${v}`);
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `evolve_verify_${opts.problem.name}_`));
+  try {
+    const compiled = await compileRustSolver({
+      candidatePath: path.resolve(opts.candidatePath),
+      workDir,
+      binaryName: "solver",
+      signal: opts.signal,
+    });
+    if (!compiled.ok || !compiled.binPath) return failure("compile", compiled.message, compiled.compileSecs);
+    return await work(compiled.binPath, workDir, compiled);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
-  if (extraPairs.length > 0) {
-    lines.push(`附加统计（最优种子）: ${extraPairs.join(" | ")}`);
-  }
-
-  const tel = bestRun?.telemetry as
-    | {
-        moves_per_sec?: number;
-        moves_evaluated?: number;
-        iters_per_sec?: number;
-        moves_per_iter?: number;
-        telemetry_warning?: string;
-        solve_elapsed_secs?: number;
-        last_improvement_secs?: number;
-        stagnant_fraction?: number;
-      }
-    | undefined;
-  if (tel) {
-    const nsPerMove = tel.moves_per_sec && tel.moves_per_sec > 0 ? Math.round(1e9 / tel.moves_per_sec) : 0;
-    const iterPart =
-      tel.iters_per_sec && tel.iters_per_sec > 0
-        ? ` | 外层迭代=${Math.round(tel.iters_per_sec).toLocaleString("en-US")} iters/s (moves/iter=${tel.moves_per_iter ?? 0}x)`
-        : "";
-    lines.push(
-      `求解遥测（最优种子）: ${Math.round(tel.moves_per_sec ?? 0).toLocaleString("en-US")} moves/s${nsPerMove > 0 ? ` (~${nsPerMove}ns/步)` : ""}${iterPart} (${(tel.moves_evaluated ?? 0).toLocaleString("en-US")} 步 / ${tel.solve_elapsed_secs ?? 0}s) | 末次改进=${tel.last_improvement_secs ?? 0}s（停滞率=${((tel.stagnant_fraction ?? 0) * 100).toFixed(1)}%）`,
-    );
-    if (tel.telemetry_warning || report.telemetry_warning) {
-      lines.push(`⚠️ 遥测口径提醒: ${tel.telemetry_warning ?? report.telemetry_warning}`);
-    }
-  }
-
-  if (typeof report.warm_start_objective === "number" && Number.isFinite(report.warm_start_objective)) {
-    const base = report.warm_base_objective;
-    const delta = report.warm_delta;
-    const deltaStr =
-      typeof delta === "number" && Number.isFinite(delta)
-        ? `相对起点 Δ=${delta >= 0 ? "+" : ""}${delta}`
-        : "";
-    const dist = report.warm_distance;
-    let distStr = "";
-    if (typeof dist === "number" && Number.isFinite(dist)) {
-      const pct = (dist * 100).toFixed(1);
-      const stateTag =
-        delta !== undefined && delta < 0 ? "破壁改进" : dist <= 0.0001 ? "原地冻结/未改动" : "等值漂移";
-      distStr = `，结构位移=${pct}% [${stateTag}]`;
-    }
-    lines.push(
-      `热启动验证${typeof base === "number" ? `（起点=${base}）` : ""}: 目标=${report.warm_start_objective}${deltaStr || distStr ? `（${deltaStr}${distStr}）` : ""}`,
-    );
-  } else if (report.warm_supported === false) {
-    lines.push("热启动验证: 未兼容 --init 热启动协议");
-  }
-
-  if (typeof report.warm_mid_objective === "number" && Number.isFinite(report.warm_mid_objective)) {
-    const mBase = report.warm_mid_base_objective;
-    const mDelta = report.warm_mid_delta;
-    const mDeltaStr =
-      typeof mDelta === "number" && Number.isFinite(mDelta)
-        ? `相对起点 Δ=${mDelta >= 0 ? "+" : ""}${mDelta}`
-        : "";
-    const mDist = report.warm_mid_distance;
-    const mDistStr =
-      typeof mDist === "number" && Number.isFinite(mDist) ? `，结构位移=${(mDist * 100).toFixed(1)}%` : "";
-    lines.push(
-      `次精英热启动验证${typeof mBase === "number" ? `（起点=${mBase}）` : ""}: 目标=${report.warm_mid_objective}${mDeltaStr || mDistStr ? `（${mDeltaStr}${mDistStr}）` : ""}`,
-    );
-  }
-
-  if (report.level_scores && Object.keys(report.level_scores).length >= 2) {
-    const entries = Object.entries(report.level_scores)
-      .map(([k, v]) => ({ key: k, lv: Number(k.replace(/^R/, "")), val: v }))
-      .sort((a, b) => a.lv - b.lv);
-    const chain = entries
-      .map((e) => `${Number.isFinite(e.lv) ? formatBudgetLevel(e.lv) : e.key}=${e.val}`)
-      .join(" → ");
-    const gain = report.scaling_gain_2x;
-    const gainStr =
-      typeof gain === "number" && Number.isFinite(gain)
-        ? `（顶层 2x 缩放增益=${gain >= 0 ? "+" : ""}${gain}）`
-        : "";
-    lines.push(`多时长实测缩放: ${chain}${gainStr}`);
-  }
-
-  return lines.join("\n");
 }
 
 /**
@@ -262,11 +161,11 @@ export async function verifyCandidate(opts: {
   /** solution 模式可选：在冷启动多种子之外，并行加跑一个以当前全局最优解为起点的热启动种子以实测破壁能力 */
   warmEvalInitId?: string | null;
   warmEvalInitPath?: string | null;
-  warmEvalBaseObjective?: number | null;
+  warmEvalBaseObjectives?: Objectives | null;
   /** solution 模式可选：再并行加跑一个次精英层热启动种子，在全局最优饱和时提供有梯度的深水精修信号 */
   warmEvalMidInitId?: string | null;
   warmEvalMidInitPath?: string | null;
-  warmEvalMidBaseObjective?: number | null;
+  warmEvalMidBaseObjectives?: Objectives | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   warmEvalSeed?: number;
@@ -282,534 +181,200 @@ export async function verifyCandidate(opts: {
   frameworkHardLineLimit?: number;
   signal?: AbortSignal;
 }): Promise<EvalReport> {
-  const { problem, candidatePath, timeBudgetLevel, saveArtifactTo, collectAllArtifactsDir } = opts;
-  const timeBudget = budgetLevelToSecs(timeBudgetLevel);
-  const extraLevels = Array.from(
-    new Set((opts.extraBudgetLevels ?? []).filter((lv) => Number.isFinite(lv) && lv !== timeBudgetLevel)),
-  ).sort((a, b) => a - b);
-  const threads = opts.threads ?? 1;
-  const seeds = opts.seeds.length > 0 ? opts.seeds : [101];
-  const resolvedCandidate = path.resolve(candidatePath);
-  const resolvedInit = opts.initSolutionPath ? path.resolve(opts.initSolutionPath) : undefined;
-  const resolvedWarmEvalInit =
-    !resolvedInit && opts.warmEvalInitPath && fs.existsSync(opts.warmEvalInitPath)
-      ? path.resolve(opts.warmEvalInitPath)
-      : undefined;
-  const resolvedWarmEvalMidInit =
-    !resolvedInit && opts.warmEvalMidInitPath && fs.existsSync(opts.warmEvalMidInitPath)
-      ? path.resolve(opts.warmEvalMidInitPath)
-      : undefined;
-  const totalTasks =
-    seeds.length + extraLevels.length + (resolvedWarmEvalInit ? 1 : 0) + (resolvedWarmEvalMidInit ? 1 : 0);
-  const seedConcurrency = Math.max(1, Math.min(totalTasks, opts.seedConcurrency ?? 1));
-
-  if (opts.checkPolicy !== false) {
-    const policyErr = checkCandidatePolicy(resolvedCandidate, opts.frameworkHardLineLimit, {
-      allowMultithread: opts.allowMultithread,
-    });
-    if (policyErr !== null) {
-      const rep: EvalReport = { valid: false, stage: "policy", error: policyErr };
-      rep.summary = formatVerificationSummary(problem, rep);
-      return rep;
-    }
-  }
-
-  const { dataDir } = problem;
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `evolve_verify_${problem.name}_`));
-  try {
-    const compiled = await compileRustSolver({
-      candidatePath: resolvedCandidate,
-      workDir,
-      binaryName: "solver",
-      signal: opts.signal,
-    });
-    if (!compiled.ok || !compiled.binPath) {
-      const rep: EvalReport = {
-        valid: false,
-        stage: "compile",
-        compile_secs: roundTo(compiled.compileSecs, 3),
-        error: compiled.message,
-      };
-      rep.summary = formatVerificationSummary(problem, rep);
-      return rep;
-    }
-
-    interface SeedEvalRecord {
-      valid: true;
+  const { problem, timeBudgetLevel: level } = opts;
+  const seeds = [...new Set(opts.seeds.length ? opts.seeds : [101])];
+  const failure = (stage: string, error: string, compileSecs?: number): EvalReport => ({
+    valid: false,
+    stage,
+    error,
+    compile_secs: compileSecs,
+  });
+  return withCompiledSolver(opts, failure, async (binPath, workDir, compiled) => {
+    type Job = {
       seed: number;
-      primary_metric: number;
-      wall_secs: number;
-      metrics: Record<string, number>;
-      telemetry?: {
-        solve_elapsed_secs: number;
-        iterations: number;
-        iters_per_sec: number;
-        moves_evaluated: number;
-        moves_per_sec: number;
-        moves_per_iter: number;
-        telemetry_warning?: string;
-        last_improvement_secs: number;
-        stagnant_fraction: number;
-        trajectory_sample: Array<[number, number]>;
-      };
-      _artifact_path: string;
-    }
-
-    type SeedOutcome =
-      | { ok: true; record: SeedEvalRecord }
-      | { ok: false; stage: string; error: string; wallSecs?: number };
-
-    const seedSem = opts.sharedSeedSem ?? new Semaphore(seedConcurrency);
-    const binPath = compiled.binPath;
-
-    const evaluateSeed = async (
-      seed: number,
-      warmInit?: string,
-      matePath?: string,
-      poolDir?: string,
-      budgetSecsOverride?: number,
-    ): Promise<SeedOutcome> => {
-      const effectiveBudget = budgetSecsOverride ?? timeBudget;
-      const run = await runRustSolverSeed({
-        binPath,
-        dataDir,
-        timeBudget: effectiveBudget,
-        seed,
-        threads,
-        workDir: fs.mkdtempSync(path.join(workDir, "seed_")),
-        initSolutionPath: warmInit,
-        initMatePath: matePath,
-        initDirPath: poolDir,
-        signal: opts.signal,
-      });
-      if (!run.ok) {
-        return { ok: false, stage: "run", wallSecs: run.wallSecs, error: run.error ?? "求解器运行失败" };
-      }
-
-      const scored = await scoreSolutionFile(problem, run.outputPath);
-      if (!scored.valid) {
-        return {
-          ok: false,
-          stage: "validate",
-          wallSecs: run.wallSecs,
-          error: scored.error ?? "解未通过官方约束核验",
-        };
-      }
-      if (scored.objective === undefined || !Number.isFinite(scored.objective)) {
-        return {
-          ok: false,
-          stage: "validate",
-          wallSecs: run.wallSecs,
-          error: "问题评分器未返回有效的数值目标 objective。",
-        };
-      }
-
-      const reported = run.meta?.reported_objective;
-      if (typeof reported === "number" && Number.isFinite(reported) && reported !== scored.objective) {
-        return {
-          ok: false,
-          stage: "verify",
-          wallSecs: run.wallSecs,
-          error: `自报值与独立验算不一致：求解器报告 ${reported}，官方验算为 ${scored.objective}。`,
-        };
-      }
-
-      const normalizedMeta: SolverMeta | undefined = run.meta
-        ? {
-            ...run.meta,
-            elapsed_secs:
-              typeof run.meta.elapsed_secs === "number" && run.meta.elapsed_secs > 0
-                ? run.meta.elapsed_secs
-                : run.wallSecs,
-          }
-        : undefined;
-      const tel = summarizeTelemetry(normalizedMeta);
-      return {
-        ok: true,
-        record: {
-          valid: true,
-          seed,
-          primary_metric: scored.objective,
-          wall_secs: roundTo(run.wallSecs, 4),
-          metrics: { ...(scored.metrics ?? {}) },
-          telemetry: tel
-            ? {
-                solve_elapsed_secs: tel.solveElapsedSecs,
-                iterations: tel.iterations,
-                iters_per_sec: tel.itersPerSec,
-                moves_evaluated: tel.movesEvaluated,
-                moves_per_sec: tel.movesPerSec,
-                moves_per_iter: tel.movesPerIter,
-                telemetry_warning: tel.telemetryWarning,
-                last_improvement_secs: tel.lastImprovementSecs,
-                stagnant_fraction: tel.stagnantFraction,
-                trajectory_sample: tel.trajectorySample,
-              }
-            : undefined,
-          _artifact_path: run.outputPath,
-        },
-      };
+      level: number;
+      kind: string;
+      init?: string;
+      parentId?: string;
+      parentObjectives?: Objectives;
     };
-
-    // 许可证跨工厂进程共享。每次独立验算后立即入池，其他种子失败也保留这次结果。
-    const runOneSeed = async (
-      ...args: [...Parameters<typeof evaluateSeed>, trialKind?: string]
-    ): Promise<SeedOutcome> => {
-      const [seed, initPath, mate, poolDir, budget = timeBudget, tag] = args;
-      const exp = opts.experiment;
-      const capacity = opts.coreBudget ?? exp;
-      const execute = async () => {
-        const referenceObjective = exp?.pool?.bestObjective ?? exp?.referenceObjective;
-        const outcome = await evaluateSeed(seed, initPath, mate, poolDir, budget);
-        if (!exp) return outcome;
-        const parentId =
-          (initPath && (tag === "warm_mid" ? opts.warmEvalMidInitId : opts.warmEvalInitId)) || undefined;
-        const parentObjective = initPath
-          ? tag === "warm_mid"
-            ? opts.warmEvalMidBaseObjective
-            : opts.warmEvalBaseObjective
-          : undefined;
-        const record: TrialRecord = {
-          source: "official",
-          algorithmId: exp.algorithmId,
-          kind: exp.kind ?? tag ?? (initPath ? "elite" : "calibration"),
-          mode: initPath ? "warm" : "cold",
-          seed,
-          budgetSecs: budget,
-          threads,
-          parentId,
-          parentObjective: parentObjective ?? undefined,
-          referenceObjective: referenceObjective ?? undefined,
-          mateId: mate ? exp.mateId : undefined,
-          wallSecs: outcome.ok ? outcome.record.wall_secs : (outcome.wallSecs ?? 0),
-          objective: outcome.ok ? outcome.record.primary_metric : null,
-          status: outcome.ok
-            ? "valid"
-            : opts.signal?.aborted
-              ? "cancelled"
-              : outcome.stage === "run"
-                ? "failed"
-                : "invalid",
-        };
-        if (outcome.ok && exp.pool) {
-          const r = outcome.record;
-          const admitted = exp.pool.admit({
-            solutionPath: r._artifact_path,
-            objective: r.primary_metric,
-            metrics: r.metrics,
-            sourceAlgorithmId: exp.algorithmId,
-            sourceAlgorithmName: exp.algorithmName,
-            sourceMode: initPath ? "warm" : "eval",
-            parentSolutionId: parentId,
-            seed,
-            elapsedWallSecs: exp.startedAtMs ? (Date.now() - exp.startedAtMs) / 1000 : 0,
-          });
-          record.admitted = admitted.admitted;
-          record.newBest = admitted.isNewBest;
-          if (admitted.isNewBest)
-            exp.log?.(
-              `  ★ 官方验算新纪录 ${admitted.previousBestObjective ?? "—"} → ${r.primary_metric}（${exp.algorithmId}，种子 ${seed}）`,
-            );
-        }
-        appendTrial(exp.runDir, record);
-        return outcome;
+    const init = opts.initSolutionPath ? path.resolve(opts.initSolutionPath) : undefined;
+    const jobs: Job[] = seeds.map((seed) => ({
+      seed,
+      level,
+      kind: "main",
+      init,
+      parentId: init ? (opts.warmEvalInitId ?? undefined) : undefined,
+      parentObjectives: init ? (opts.warmEvalBaseObjectives ?? undefined) : undefined,
+    }));
+    for (const extra of new Set(opts.extraBudgetLevels))
+      if (extra !== level) jobs.push({ ...jobs[0], level: extra, kind: "budget" });
+    if (!init && opts.warmEvalInitPath)
+      jobs.push({
+        seed: opts.warmEvalSeed ?? 303,
+        level,
+        kind: "elite",
+        init: opts.warmEvalInitPath,
+        parentId: opts.warmEvalInitId ?? undefined,
+        parentObjectives: opts.warmEvalBaseObjectives ?? undefined,
+      });
+    if (!init && opts.warmEvalMidInitPath)
+      jobs.push({
+        seed: opts.warmEvalMidSeed ?? 404,
+        level,
+        kind: "mid",
+        init: opts.warmEvalMidInitPath,
+        parentId: opts.warmEvalMidInitId ?? undefined,
+        parentObjectives: opts.warmEvalMidBaseObjectives ?? undefined,
+      });
+    const source = fs.readFileSync(opts.candidatePath, "utf8");
+    const sem = opts.sharedSeedSem ?? new Semaphore(opts.seedConcurrency ?? 1);
+    const exp = opts.experiment;
+    const capacity = opts.coreBudget ?? exp;
+    const threads = opts.threads ?? 1;
+    const execute = async (job: Job, index: number) => {
+      const budget = budgetLevelToSecs(job.level);
+      const trial: TrialRecord = {
+        algorithmId: exp?.algorithmId ?? "",
+        source: "official",
+        mode: job.init ? "warm" : "cold",
+        seed: job.seed,
+        budgetSecs: budget,
+        wallSecs: 0,
+        objectives: null,
+        parentId: job.parentId,
+        parentObjectives: job.parentObjectives,
+        kind: exp?.kind ?? job.kind,
+        threads,
       };
       try {
-        return capacity
-          ? await withSolverCores(capacity.runDir, capacity.cores, "official", execute, {
-              threads,
-              signal: opts.signal,
-            })
-          : await execute();
-      } catch (err) {
-        if (!opts.signal?.aborted) throw err;
-        return { ok: false, stage: "run", error: "已到达求解截止时间" };
-      }
-    };
-
-    // 检查源码是否声明 --init-mate / --init-dir（仅对支持的算法传入，避免非目标参数导致 CLI 报错）
-    const candSrcText = fs.existsSync(resolvedCandidate) ? fs.readFileSync(resolvedCandidate, "utf-8") : "";
-    const warmMateArg =
-      resolvedWarmEvalInit && opts.warmEvalMatePath && candSrcText.includes("--init-mate")
-        ? path.resolve(opts.warmEvalMatePath)
-        : undefined;
-    const warmPoolDirArg =
-      resolvedWarmEvalInit && opts.warmEvalPoolDir && candSrcText.includes("--init-dir")
-        ? path.resolve(opts.warmEvalPoolDir)
-        : undefined;
-    const warmEvalSeed = opts.warmEvalSeed ?? 303;
-    const warmEvalMidSeed = opts.warmEvalMidSeed ?? 404;
-
-    const coldPromises = seeds.map((seed) => seedSem.withPermit(() => runOneSeed(seed, resolvedInit)));
-    const extraLevelPromises = extraLevels.map((lv) =>
-      seedSem.withPermit(async () => {
-        const out = await runOneSeed(
-          seeds[0],
-          resolvedInit,
-          undefined,
-          undefined,
-          budgetLevelToSecs(lv),
-          `L${String(lv).replace("-", "m").replace(".", "_")}`,
-        );
-        return { level: lv, outcome: out };
-      }),
-    );
-    const warmPromise: Promise<SeedOutcome | null> = resolvedWarmEvalInit
-      ? seedSem.withPermit(() => runOneSeed(warmEvalSeed, resolvedWarmEvalInit, warmMateArg, warmPoolDirArg))
-      : Promise.resolve(null);
-    // 次精英热启验证严禁传入含更优解的 --init-dir / --init-mate，并采用低一挡位（R_eval-1=30s）与对照冷启凑满 1 核 60s，杜绝 16 核排队翻倍耗时
-    const warmMidBudgetSecs =
-      extraLevels.length > 0 ? budgetLevelToSecs(Math.max(timeBudgetLevel - 1, -3)) : timeBudget;
-    const warmMidPromise: Promise<SeedOutcome | null> = resolvedWarmEvalMidInit
-      ? seedSem.withPermit(() =>
-          runOneSeed(
-            warmEvalMidSeed,
-            resolvedWarmEvalMidInit,
-            undefined,
-            undefined,
-            warmMidBudgetSecs,
-            "warm_mid",
-          ),
-        )
-      : Promise.resolve(null);
-
-    const [outcomes, extraLevelResults, warmOutcome, warmMidOutcome] = await Promise.all([
-      Promise.all(coldPromises),
-      Promise.all(extraLevelPromises),
-      warmPromise,
-      warmMidPromise,
-    ]);
-
-    const firstFail = outcomes.find((o): o is Extract<SeedOutcome, { ok: false }> => !o.ok);
-    if (firstFail) {
-      const rep: EvalReport = {
-        valid: false,
-        stage: firstFail.stage,
-        compile_secs: roundTo(compiled.compileSecs, 3),
-        error: firstFail.error,
-      };
-      rep.summary = formatVerificationSummary(problem, rep);
-      return rep;
-    }
-
-    const runs: SeedEvalRecord[] = outcomes.map((o) => (o as Extract<SeedOutcome, { ok: true }>).record);
-    const seedScores: Record<string, number> = {};
-    for (const r of runs) {
-      seedScores[String(r.seed)] = r.primary_metric;
-    }
-
-    const bestRun = runs.reduce((a, b) => (b.primary_metric < a.primary_metric ? b : a));
-    const worstRun = runs.reduce((a, b) => (a.primary_metric < b.primary_metric ? b : a));
-
-    if (saveArtifactTo && fs.existsSync(bestRun._artifact_path)) {
-      fs.mkdirSync(path.dirname(saveArtifactTo), { recursive: true });
-      fs.copyFileSync(bestRun._artifact_path, saveArtifactTo);
-    }
-
-    const collectedArtifacts: NonNullable<EvalReport["collected_artifacts"]> = [];
-    if (collectAllArtifactsDir) {
-      fs.mkdirSync(collectAllArtifactsDir, { recursive: true });
-      for (const r of runs) {
-        if (!fs.existsSync(r._artifact_path)) continue;
-        const dest = path.join(
-          collectAllArtifactsDir,
-          `seed_${r.seed}_${resolvedInit ? "warm" : "cold"}.json`,
-        );
-        fs.copyFileSync(r._artifact_path, dest);
-        collectedArtifacts.push({
-          seed: r.seed,
-          objective: r.primary_metric,
-          path: dest,
-          warmStart: Boolean(resolvedInit),
-          metrics: r.metrics,
+        const run = await runRustSolverSeed({
+          binPath,
+          dataDir: problem.dataDir,
+          seed: job.seed,
+          timeBudget: budget,
+          threads,
+          workDir: fs.mkdtempSync(path.join(workDir, "seed_")),
+          initSolutionPath: job.init,
+          initMatePath:
+            job.init && source.includes("--init-mate") ? (opts.warmEvalMatePath ?? undefined) : undefined,
+          initDirPath:
+            job.init && source.includes("--init-dir") ? (opts.warmEvalPoolDir ?? undefined) : undefined,
+          signal: opts.signal,
         });
-      }
-      if (warmOutcome?.ok && fs.existsSync(warmOutcome.record._artifact_path)) {
-        const wr = warmOutcome.record;
-        const dest = path.join(collectAllArtifactsDir, `seed_${wr.seed}_warm_eval.json`);
-        fs.copyFileSync(wr._artifact_path, dest);
-        collectedArtifacts.push({
-          seed: wr.seed,
-          objective: wr.primary_metric,
-          path: dest,
-          warmStart: true,
-          parentSolutionId: opts.warmEvalInitId ?? undefined,
-          metrics: wr.metrics,
-        });
-      }
-      if (warmMidOutcome?.ok && fs.existsSync(warmMidOutcome.record._artifact_path)) {
-        const wmr = warmMidOutcome.record;
-        const dest = path.join(collectAllArtifactsDir, `seed_${wmr.seed}_warm_mid_eval.json`);
-        fs.copyFileSync(wmr._artifact_path, dest);
-        collectedArtifacts.push({
-          seed: wmr.seed,
-          objective: wmr.primary_metric,
-          path: dest,
-          warmStart: true,
-          parentSolutionId: opts.warmEvalMidInitId ?? undefined,
-          metrics: wmr.metrics,
-        });
-      }
-      for (const el of extraLevelResults) {
-        if (el.outcome.ok && fs.existsSync(el.outcome.record._artifact_path)) {
-          const er = el.outcome.record;
-          const tag = `L${String(el.level).replace("-", "m").replace(".", "_")}`;
-          const dest = path.join(collectAllArtifactsDir, `seed_${er.seed}_${tag}.json`);
-          fs.copyFileSync(er._artifact_path, dest);
-          collectedArtifacts.push({
-            seed: er.seed,
-            objective: er.primary_metric,
-            path: dest,
-            warmStart: Boolean(resolvedInit),
-            metrics: er.metrics,
+        trial.wallSecs = run.wallSecs;
+        if (!run.ok) {
+          trial.status = "failed";
+          throw new Error(run.error);
+        }
+        const result = await scoreSolutionFile(problem, run.outputPath);
+        if (!result.valid) throw new Error(result.error);
+        const { objectives } = result;
+        if (run.meta?.reported_objectives) {
+          const reported = run.meta.reported_objectives;
+          if (
+            !Object.keys(objectives).every((k) => Object.hasOwn(reported, k) && reported[k] === objectives[k])
+          )
+            throw new Error("自报目标与官方独立验算不一致");
+        }
+        const tel = summarizeTelemetry(run.meta);
+        const metrics = {
+          ...result.metrics,
+          ...(tel && {
+            moves_per_sec: tel.movesPerSec,
+            iters_per_sec: tel.itersPerSec,
+            moves_per_iter: tel.movesPerIter,
+          }),
+        };
+        trial.status = "valid";
+        trial.objectives = objectives;
+        if (exp?.pool) {
+          const admitted = exp.pool.admit({
+            solutionPath: run.outputPath,
+            objectives,
+            metrics,
+            sourceAlgorithmId: exp.algorithmId,
+            sourceAlgorithmName: exp.algorithmName,
+            sourceMode: job.init ? "warm" : "eval",
+            parentSolutionId: job.parentId,
+            seed: job.seed,
+            elapsedWallSecs: exp.startedAtMs ? (Date.now() - exp.startedAtMs) / 1000 : 0,
           });
+          trial.admitted = admitted.admitted;
+          trial.newBest = admitted.isNewBest;
         }
-      }
-    }
-
-    // 汇总多时长对数级别配对得分（统一采用 seeds[0] 同种子对照）与顶层 2x 缩放增益
-    const levelScores: Record<string, number> = {};
-    const primarySeedRun = runs.find((r) => r.seed === seeds[0]) ?? runs[0];
-    const levelKey = (lv: number) => `R${Number.isInteger(lv) ? lv : lv.toFixed(1)}`;
-    const validLevelPoints: Array<{ lv: number; val: number }> = [];
-    for (const el of extraLevelResults) {
-      if (el.outcome.ok) {
-        levelScores[levelKey(el.level)] = el.outcome.record.primary_metric;
-        validLevelPoints.push({ lv: el.level, val: el.outcome.record.primary_metric });
-      }
-    }
-    if (validLevelPoints.length > 0 && primarySeedRun) {
-      levelScores[levelKey(timeBudgetLevel)] = primarySeedRun.primary_metric;
-      validLevelPoints.push({ lv: timeBudgetLevel, val: primarySeedRun.primary_metric });
-      validLevelPoints.sort((a, b) => a.lv - b.lv);
-    }
-    let scalingGain2x: number | undefined;
-    if (validLevelPoints.length >= 2) {
-      const prevPt = validLevelPoints[validLevelPoints.length - 2];
-      const topPt = validLevelPoints[validLevelPoints.length - 1];
-      const lvDiff = topPt.lv - prevPt.lv;
-      if (lvDiff > 0) {
-        // 统一折算为每 2 倍时长（+1 级）的定向净增益：正值代表翻倍预算带来改进
-        const rawGain = prevPt.val - topPt.val;
-        scalingGain2x = rawGain / lvDiff;
-      }
-    }
-
-    let warmSupported: boolean | undefined;
-    let warmStartObjective: number | undefined = resolvedInit ? bestRun.primary_metric : undefined;
-    let warmBaseObjective: number | undefined;
-    let warmDelta: number | undefined;
-    let warmDistance: number | undefined;
-    let warmMidBaseObjective: number | undefined;
-    let warmMidObjective: number | undefined;
-    let warmMidDelta: number | undefined;
-    let warmMidDistance: number | undefined;
-    if (resolvedWarmEvalInit) {
-      if (warmOutcome?.ok) {
-        warmSupported = true;
-        warmStartObjective = warmOutcome.record.primary_metric;
-        if (typeof opts.warmEvalBaseObjective === "number" && Number.isFinite(opts.warmEvalBaseObjective)) {
-          warmBaseObjective = opts.warmEvalBaseObjective;
-          warmDelta = warmStartObjective - warmBaseObjective;
+        const record: SeedEvaluation = {
+          seed: job.seed,
+          level: job.level,
+          mode: trial.mode,
+          objectives,
+          metrics,
+          wallSecs: run.wallSecs,
+          parentSolutionId: job.parentId,
+          telemetry: tel,
+        };
+        if (opts.collectAllArtifactsDir) {
+          ensureDir(opts.collectAllArtifactsDir);
+          record.artifact = path.join(opts.collectAllArtifactsDir, `${index}_${job.kind}_${job.seed}.json`);
+          fs.copyFileSync(run.outputPath, record.artifact);
         }
-        const d = computeSolutionFileDistance(resolvedWarmEvalInit, warmOutcome.record._artifact_path);
-        if (d !== null) warmDistance = d;
-      } else {
-        warmSupported = false;
+        return { record, path: run.outputPath };
+      } catch (e) {
+        trial.status = opts.signal?.aborted ? "cancelled" : trial.status === "failed" ? "failed" : "invalid";
+        trial.error = String(e);
+        throw e;
+      } finally {
+        if (exp) appendTrial(exp.runDir, trial);
       }
-    } else if (resolvedInit) {
-      const d = computeSolutionFileDistance(resolvedInit, bestRun._artifact_path);
-      if (d !== null) warmDistance = d;
-    }
-    if (resolvedWarmEvalMidInit && warmMidOutcome?.ok) {
-      warmMidObjective = warmMidOutcome.record.primary_metric;
-      if (
-        typeof opts.warmEvalMidBaseObjective === "number" &&
-        Number.isFinite(opts.warmEvalMidBaseObjective)
-      ) {
-        warmMidBaseObjective = opts.warmEvalMidBaseObjective;
-        warmMidDelta = warmMidObjective - warmMidBaseObjective;
-      }
-      const dm = computeSolutionFileDistance(resolvedWarmEvalMidInit, warmMidOutcome.record._artifact_path);
-      if (dm !== null) warmMidDistance = dm;
-    }
-
-    const cleanRuns: Array<Record<string, unknown>> = runs.map(({ _artifact_path: _omit, ...rest }) => ({
-      ...rest.metrics,
-      ...rest,
-    }));
-    const bestRunClean = cleanRuns.find((r) => r.seed === bestRun.seed) ?? cleanRuns[0];
-
-    const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
-    const objectives = runs.map((r) => r.primary_metric);
-    const movesPs = runs.map((r) => r.telemetry?.moves_per_sec ?? 0);
-    const itersPs = runs.map((r) => r.telemetry?.iters_per_sec ?? 0);
-
-    const meanObjective = mean(objectives);
-    const bestObjective = bestRun.primary_metric;
-    const worstObjective = worstRun.primary_metric;
-    const seedSpread = Math.max(...objectives) - Math.min(...objectives);
-    const meanMovesPerSec = roundTo(mean(movesPs), 1);
-    const meanItersPerSec = roundTo(mean(itersPs), 1);
-    const telemetryWarning = runs.find((r) => r.telemetry?.telemetry_warning)?.telemetry?.telemetry_warning;
-
-    const metrics: Record<string, number> = {
-      ...bestRun.metrics,
-      mean_objective: meanObjective,
-      best_objective: bestObjective,
-      worst_objective: worstObjective,
-      seed_spread: seedSpread,
-      moves_per_sec: meanMovesPerSec,
-      ...(meanItersPerSec > 0 ? { iters_per_sec: meanItersPerSec } : {}),
-      ...(bestRun.telemetry?.moves_per_iter ? { moves_per_iter: bestRun.telemetry.moves_per_iter } : {}),
-      stagnant_fraction: bestRun.telemetry?.stagnant_fraction ?? 0,
-      ...(warmStartObjective !== undefined ? { warm_objective: warmStartObjective } : {}),
-      ...(warmDelta !== undefined ? { warm_delta: warmDelta } : {}),
-      ...(warmDistance !== undefined ? { warm_distance: warmDistance } : {}),
-      ...(warmMidObjective !== undefined ? { warm_mid_objective: warmMidObjective } : {}),
-      ...(warmMidDelta !== undefined ? { warm_mid_delta: warmMidDelta } : {}),
-      ...(warmMidDistance !== undefined ? { warm_mid_distance: warmMidDistance } : {}),
-      ...(scalingGain2x !== undefined ? { scaling_gain_2x: scalingGain2x } : {}),
     };
-
+    const outcomes = await Promise.allSettled(
+      jobs.map((j, i) =>
+        sem.withPermit(() =>
+          capacity
+            ? withSolverCores(capacity.runDir, capacity.cores, "official", () => execute(j, i), {
+                threads,
+                signal: opts.signal,
+              })
+            : execute(j, i),
+        ),
+      ),
+    );
+    const successes = outcomes.flatMap((o) => (o.status === "fulfilled" ? [o.value] : []));
+    const runs = successes.map((o) => o.record);
+    const errors = outcomes.flatMap((o, i) =>
+      o.status === "rejected" ? [`种子 ${jobs[i].seed} (${jobs[i].kind})：${o.reason}`] : [],
+    );
+    const main = outcomes
+      .slice(0, seeds.length)
+      .flatMap((o) => (o.status === "fulfilled" ? [o.value.record] : []));
+    const points = frontier(successes, (o) => o.record.objectives, problem.targets).filter(
+      (p, i, arr) => arr.findIndex((q) => equalObjectives(q.record.objectives, p.record.objectives)) === i,
+    );
+    if (opts.saveArtifactTo && points.length) {
+      ensureDir(path.dirname(opts.saveArtifactTo));
+      fs.copyFileSync(points[0].path, opts.saveArtifactTo);
+      if (!points[0].record.artifact) points[0].record.artifact = opts.saveArtifactTo;
+    }
+    const valid = main.length === seeds.length;
     const report: EvalReport = {
-      valid: true,
-      problem: problem.name,
-      candidate: resolvedCandidate,
-      budget_level: timeBudgetLevel,
-      time_budget_secs: timeBudget,
-      level_scores: Object.keys(levelScores).length >= 2 ? levelScores : undefined,
-      scaling_gain_2x: scalingGain2x,
+      valid,
+      stage: valid ? undefined : "validate",
+      error: valid ? undefined : errors.join("\n"),
+      errors,
+      objectives: main.length ? meanObjectives(main.map((r) => r.objectives)) : undefined,
+      metrics: {
+        moves_per_sec: main.reduce((sum, r) => sum + (r.metrics.moves_per_sec ?? 0), 0) / (main.length || 1),
+      },
+      runs,
+      frontier: points.map((o) => o.record),
+      seed_scores: Object.fromEntries(main.map((r) => [r.seed, r.objectives])),
+      compile_secs: compiled.compileSecs,
+      budget_level: level,
       threads,
-      seeds,
-      seed_scores: seedScores,
-      warm_base_objective: warmBaseObjective,
-      warm_start_objective: warmStartObjective,
-      warm_delta: warmDelta,
-      warm_distance: warmDistance,
-      warm_mid_base_objective: warmMidBaseObjective,
-      warm_mid_objective: warmMidObjective,
-      warm_mid_delta: warmMidDelta,
-      warm_mid_distance: warmMidDistance,
-      warm_supported: warmSupported,
-      telemetry_warning: telemetryWarning,
-      collected_artifacts: collectedArtifacts.length > 0 ? collectedArtifacts : undefined,
-      compile_secs: roundTo(compiled.compileSecs, 3),
-      compile_warnings: compiled.message,
-      mean_objective: meanObjective,
-      best_objective: bestObjective,
-      worst_objective: worstObjective,
-      seed_spread: seedSpread,
-      mean_moves_per_sec: meanMovesPerSec,
-      metrics,
-      best_run_diagnostics: bestRunClean,
-      runs: cleanRuns,
     };
     report.summary = formatVerificationSummary(problem, report);
     return report;
-  } finally {
-    fs.rmSync(workDir, { recursive: true, force: true });
-  }
+  });
 }
 
 function parseSeedList(seeds: string): number[] {
@@ -835,10 +400,10 @@ export async function runOfficialVerifier(opts: {
   initSolutionPath?: string | null;
   warmEvalInitId?: string | null;
   warmEvalInitPath?: string | null;
-  warmEvalBaseObjective?: number | null;
+  warmEvalBaseObjectives?: Objectives | null;
   warmEvalMidInitId?: string | null;
   warmEvalMidInitPath?: string | null;
-  warmEvalMidBaseObjective?: number | null;
+  warmEvalMidBaseObjectives?: Objectives | null;
   warmEvalMatePath?: string | null;
   warmEvalPoolDir?: string | null;
   seedConcurrency?: number;
@@ -875,10 +440,10 @@ export async function runOfficialVerifier(opts: {
       initSolutionPath: opts.initSolutionPath,
       warmEvalInitId: opts.warmEvalInitId,
       warmEvalInitPath: opts.warmEvalInitPath,
-      warmEvalBaseObjective: opts.warmEvalBaseObjective,
+      warmEvalBaseObjectives: opts.warmEvalBaseObjectives,
       warmEvalMidInitId: opts.warmEvalMidInitId,
       warmEvalMidInitPath: opts.warmEvalMidInitPath,
-      warmEvalMidBaseObjective: opts.warmEvalMidBaseObjective,
+      warmEvalMidBaseObjectives: opts.warmEvalMidBaseObjectives,
       warmEvalMatePath: opts.warmEvalMatePath,
       warmEvalPoolDir: opts.warmEvalPoolDir,
       saveArtifactTo: opts.artifactOut,
@@ -930,10 +495,11 @@ export async function evaluateBatch(opts: {
   const batchDir = path.dirname(path.dirname(candidates[0].codePath));
   const cohortPath = path.join(batchDir, "evaluation_cohort.json");
   type Cohort = {
-    champion?: { id: string; filePath: string; objective: number };
-    mid?: { id: string; filePath: string; objective: number };
-    mate?: { id: string; filePath: string; objective: number };
+    champion?: { id: string; filePath: string; objectives: Objectives };
+    mid?: { id: string; filePath: string; objectives: Objectives };
+    mate?: { id: string; filePath: string; objectives: Objectives };
     donors: Array<{ id: string; filePath: string }>;
+    preferredParents: Record<string, { id: string; filePath: string; objectives: Objectives }>;
     holdoutSeeds: number[];
   };
   let cohort: Cohort;
@@ -952,6 +518,14 @@ export async function evaluateBatch(opts: {
     }
     cohort = {
       champion: champ ?? undefined,
+      preferredParents: Object.fromEntries(
+        candidates.flatMap((ind) => {
+          const point = pool?.frontier.find((p) => p.id === ind.preferredParentId);
+          return point
+            ? [[ind.id, { id: point.id, filePath: point.filePath, objectives: point.objectives }]]
+            : [];
+        }),
+      ),
       mid: pool?.sampleMidTierForWarmEval() ?? undefined,
       mate: champ ? (pool?.sampleDistinctMate(champ.id) ?? undefined) : undefined,
       donors: (pool?.solutions ?? []).map(({ id, filePath }) => ({ id, filePath })),
@@ -978,7 +552,7 @@ export async function evaluateBatch(opts: {
     log,
     algorithmId: ind.id,
     algorithmName: ind.algorithmName || ind.islandSlug,
-    referenceObjective: cohort.champion?.objective,
+
     mateId: cohort.mate?.id,
   });
 
@@ -993,6 +567,7 @@ export async function evaluateBatch(opts: {
     candidates.map(async (ind) => {
       const cdir = path.dirname(ind.codePath);
       const fullJson = path.join(cdir, "eval_full.json");
+      const warmParent = cohort.preferredParents[ind.id] ?? cohort.champion;
       const artOut = path.join(cdir, SOLUTION_FILENAME);
       const collectDir = pool ? path.join(cdir, "eval_artifacts") : null;
       const { report, summary } = await runOfficialVerifier({
@@ -1004,12 +579,12 @@ export async function evaluateBatch(opts: {
         jsonOut: fullJson,
         artifactOut: artOut,
         collectAllArtifactsDir: collectDir,
-        warmEvalInitId: cohort.champion?.id ?? null,
-        warmEvalInitPath: cohort.champion?.filePath ?? null,
-        warmEvalBaseObjective: cohort.champion?.objective ?? null,
+        warmEvalInitId: warmParent?.id ?? null,
+        warmEvalInitPath: warmParent?.filePath ?? null,
+        warmEvalBaseObjectives: warmParent?.objectives ?? null,
         warmEvalMidInitId: cohort.mid?.id ?? null,
         warmEvalMidInitPath: cohort.mid?.filePath ?? null,
-        warmEvalMidBaseObjective: cohort.mid?.objective ?? null,
+        warmEvalMidBaseObjectives: cohort.mid?.objectives ?? null,
         warmEvalMatePath: cohort.mate?.filePath ?? null,
         warmEvalPoolDir: cohort.donors.length ? frozenPoolDir : null,
         sharedSeedSem: globalSeedSem,
@@ -1034,15 +609,12 @@ export async function evaluateBatch(opts: {
       const parent = db.individuals[ind.parentIds[0]];
       if (parent?.valid && !ind.unchangedFromParent) {
         const shared = Object.keys(ind.seedScores).filter((k) => parent.seedScores[k] !== undefined);
-        const gains = shared.map((k) => parent.seedScores[k] - ind.seedScores[k]);
-        const close =
-          gains.length > 0 &&
-          Math.abs(gains.reduce((a, b) => a + b, 0) / gains.length) <= cfg.improvementEpsilon;
-        const mixed = gains.some((v) => v > 0) && gains.some((v) => v <= 0);
+        const gains = shared.map((k) => dominance(parent.seedScores[k], ind.seedScores[k], problem.targets));
+        const uncertain = gains.some((v) => v === 0) || (gains.includes(1) && gains.includes(-1));
         const mode = db.specs.find((spec) => spec.idx === ind.islandIdx)?.mode;
         const warm =
           cohort.champion && (mode === "breaker" || mode === "refine") ? cohort.champion : undefined;
-        if (close || mixed) {
+        if (uncertain) {
           const evidence: NonNullable<Individual["pairedEvidence"]> = {
             parentId: parent.id,
             hypothesis: ind.hypothesis,
@@ -1065,7 +637,7 @@ export async function evaluateBatch(opts: {
                   signal,
                   initSolutionPath: warm?.filePath,
                   warmEvalInitId: warm?.id,
-                  warmEvalBaseObjective: warm?.objective,
+                  warmEvalBaseObjectives: warm?.objectives,
                   experiment: { ...experiment(subject), kind: `holdout:${ind.id}` },
                   allowMultithread: cfg.allowMultithread,
                   frameworkHardLineLimit: cfg.codeLineHardLimit,
@@ -1078,7 +650,7 @@ export async function evaluateBatch(opts: {
               if (candidate !== undefined && control !== undefined)
                 evidence.pairs.push({ seed, candidate, parent: control });
             }
-            const ds = evidence.pairs.map((p) => p.parent - p.candidate);
+            const ds = evidence.pairs.map((p) => dominance(p.parent, p.candidate, problem.targets));
             if (ds.length === cohort.holdoutSeeds.length) {
               if (ds.every((d) => d > 0)) evidence.verdict = "supported";
               if (ds.every((d) => d < 0)) evidence.verdict = "worse";

@@ -19,7 +19,7 @@ meta_model = options.pop("meta_model", default_model)
 argv = ["bun", str(entry), "step", "run", "--agent", f"antigravity:{default_model}",
         "--meta-agent", f"antigravity:{meta_model}", "--problem", str(options.pop("problem", "nile"))]
 names = {"num_islands": "islands", "resume_dir": "resume", "eval_seeds": "seeds",
-         "improvement_epsilon": "epsilon", "code_line_soft_limit": "line-soft-limit",
+         "code_line_soft_limit": "line-soft-limit",
          "code_line_hard_limit": "line-hard-limit", "agent_self_test_budget": "self-test-budget",
          "eval_full_budget": "full-budget", "max_eval_concurrency": "eval-concurrency",
          "num_synthesis_variants": "synthesis-variants"}
@@ -80,7 +80,7 @@ try:
             raise RuntimeError(f"未知引擎事件 {event['type']}")
     if await proc.wait() or done is None:
         raise RuntimeError("求解引擎提前退出，请检查运行日志")
-    print(f"最优解 {done.get('bestObjective')}，报告 {done['reportPath']}")
+    print(f"前沿点数 {len(done.get('frontier', []))}，报告 {done['reportPath']}")
 finally:
     for task in pending.values():
         task.cancel()

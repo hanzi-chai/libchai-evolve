@@ -1,29 +1,11 @@
+import type { Objectives, Target } from "./objectives.ts";
 /** libchai-evolve v3 核心类型定义（问题定义与求解手段解耦 + 双目标元演化 + 多核解池协同） */
 
 export type EvolutionMode = "fixed" | "adaptive";
 
-export interface DisplayMetric {
-  metric: string;
-  label: string;
-  /** 格式化方式：".2f" | ".3f" | ",.0f" | "g" | "d" | "pct" */
-  fmt?: string;
-}
-
-export interface ObjectiveConfig {
-  metric: string;
-  tieBreakers: string[];
-  displayMetrics: DisplayMetric[];
-}
-
-/** 单解客观评分结果（由问题专属 score.ts 返回） */
-export interface SolutionScoreResult {
-  valid: boolean;
-  error?: string;
-  /** 单次解的精确主目标标量（用于跨种子统计聚合与自报值核验） */
-  objective?: number;
-  /** 可选附加统计数据（如分码长选重、唯一编码数等），最优种子的统计将透传进 EvalReport.metrics */
-  metrics?: Record<string, number>;
-}
+export type SolutionScoreResult =
+  | { valid: true; objectives: Objectives; metrics?: Record<string, number> }
+  | { valid: false; error: string; metrics?: Record<string, number> };
 
 /** 求解器与评分器交换的 JSON 值。 */
 export type Solution = null | boolean | number | string | Solution[] | { [key: string]: Solution };
@@ -60,53 +42,43 @@ export interface ProblemConfig {
   scorerPath: string;
   dataDir: string;
   candidateFilename: string;
-  objective: ObjectiveConfig;
+  targets: Target[];
   evaluate: EvaluateSolution;
 }
 
+export interface TelemetryDiagnostic {
+  solveElapsedSecs: number;
+  iterations: number;
+  itersPerSec: number;
+  movesEvaluated: number;
+  movesPerSec: number;
+  movesPerIter: number;
+  telemetryWarning?: string;
+  lastImprovementSecs: number;
+  stagnantFraction: number;
+  trajectorySample: Array<[number, number]>;
+}
+
+export interface SeedEvaluation {
+  telemetry?: TelemetryDiagnostic;
+  seed: number;
+  level: number;
+  mode: "cold" | "warm";
+  objectives: Objectives;
+  metrics: Record<string, number>;
+  wallSecs: number;
+  artifact?: string;
+  parentSolutionId?: string;
+}
 export interface EvalReport {
   valid: boolean;
   stage?: string;
   error?: string;
+  objectives?: Objectives;
+  seed_scores?: Record<string, Objectives>;
   metrics?: Record<string, number>;
-  /** 可选按随机种子拆分的主指标值，用于配对统计显著性检验 */
-  seed_scores?: Record<string, number>;
-  /** 可选热启动评测起点目标值（从当前全局最优出发） */
-  warm_base_objective?: number;
-  /** 可选热启动评测主指标值（仅当提供 --init 初始解或附加热启动评测时产生） */
-  warm_start_objective?: number;
-  /** 可选热启动相对起点的增量（warm_start_objective - warm_base_objective，负值代表改进） */
-  warm_delta?: number;
-  /** 可选热启动产出解与起点解之间的归一化结构位移（0=原地未动，>0 表示发生了结构重排/等值漂移） */
-  warm_distance?: number;
-  /** 可选次精英层热启动起点目标值（当全局最优已深度饱和时提供有梯度的深水精修判别信号） */
-  warm_mid_base_objective?: number;
-  /** 可选次精英层热启动结果目标值 */
-  warm_mid_objective?: number;
-  /** 可选次精英层热启动相对起点增量 */
-  warm_mid_delta?: number;
-  /** 可选次精英层热启动结构位移 */
-  warm_mid_distance?: number;
-  /** 可选是否通过热启动兼容性检验 */
-  warm_supported?: boolean;
-  /** 可选遥测口径异常告警（如 moves/iter 比值异常） */
-  telemetry_warning?: string;
-  /** 主评估使用的对数时间级别（以 1 分钟为零点 R0，60*2^k 秒） */
-  budget_level?: number;
-  /** 多时长阶梯同种子实测得分映射（键如 "R-1"、"R0"） */
-  level_scores?: Record<string, number>;
-  /** 相邻 2 倍时长阶梯的配对缩放收益（正值代表预算翻倍带来净提升） */
-  scaling_gain_2x?: number;
-  /** 可选本次验证所有有效种子产出的解文件清单（供解池吸收，避免算力浪费） */
-  collected_artifacts?: Array<{
-    seed: number;
-    objective: number;
-    path: string;
-    warmStart?: boolean;
-    parentSolutionId?: string;
-    metrics?: Record<string, number>;
-  }>;
-  runs?: Array<Record<string, unknown>>;
+  runs?: SeedEvaluation[];
+  frontier?: SeedEvaluation[];
   summary?: string;
   [key: string]: unknown;
 }
@@ -114,7 +86,7 @@ export interface EvalReport {
 /** 经官方评分器独立验算入池的精英解记录 */
 export interface SolutionRecord {
   id: string;
-  objective: number;
+  objectives: Objectives;
   metrics: Record<string, number>;
   filePath: string;
   hash: string;
@@ -137,15 +109,14 @@ export interface ImportedAlgorithmRef {
   algorithmName: string;
   codePath: string;
   codeLines: number;
-  originPrimaryMetric: number | null;
-  originBestObjective: number | null;
+  objectives: Objectives | null;
   keyMechanisms: string[];
 }
 
-/** 全局最优解刷新事件（用于绘制墙钟时间收敛轨迹） */
+/** 前沿扩展事件（记录实测向量与发现时刻） */
 export interface SolutionImprovementEvent {
   elapsedWallSecs: number;
-  objective: number;
+  objectives: Objectives;
   solutionId: string;
   algorithmId: string;
   algorithmName: string;
@@ -161,7 +132,10 @@ export interface SolutionPoolState {
   totalEvaluated: number;
   totalAdmitted: number;
   bestSolutionId: string | null;
-  bestObjective: number | null;
+  frontier: SolutionRecord[];
+  targets: Target[];
+  recommendation?: { id: string; reason: string };
+  frontierSize: number;
   lastImprovedWallSecs: number;
   solutions: SolutionRecord[];
   improvements: SolutionImprovementEvent[];
@@ -194,19 +168,14 @@ export interface FoundryAlgorithmStat {
     string,
     {
       runs: number;
-      best: number | null;
-      mean: number | null;
       coldRuns?: number;
-      coldBest?: number | null;
-      coldMean?: number | null;
       warmRuns?: number;
-      warmBest?: number | null;
       warmImps?: number;
     }
   >;
   admitted: number;
   bestImprovements: number;
-  bestObjective: number | null;
+  frontierSize: number;
   totalCpuSecs: number;
 }
 
@@ -215,7 +184,7 @@ export interface FoundrySummary {
   totalWorkersRuns: number;
   totalCpuSecs: number;
   wallElapsedSecs: number;
-  bestObjective: number | null;
+  frontierSize: number;
   bestSolutionPath: string | null;
   algorithms: FoundryAlgorithmStat[];
 }
@@ -229,6 +198,7 @@ export interface Individual {
   codePath: string;
   agentName: string;
   parentIds: string[];
+  preferredParentId?: string;
   migrantIds: string[];
   valid: boolean;
   error: string;
@@ -236,43 +206,21 @@ export interface Individual {
   hypothesis: string;
   keyMechanisms: string[];
   agentNotes: string;
-  primaryMetric: number | null;
+  objectives: Objectives | null;
   pairedEvidence?: {
     parentId: string;
     hypothesis: string;
     mode: "cold" | "warm";
     parentSolutionId?: string;
     budgetSecs: number;
-    pairs: Array<{ seed: number; candidate: number; parent: number }>;
+    pairs: Array<{ seed: number; candidate: Objectives; parent: Objectives }>;
     verdict: "supported" | "uncertain" | "worse";
   };
-  /** 可选官方热启动评测指标（以当前全局最优为起点同步评估） */
-  warmBaseObjective?: number | null;
-  warmObjective?: number | null;
-  warmDelta?: number | null;
-  /** 热启动产出解相对起点解的结构位移（0=原地冻结，>0=发生实际重排/等值漂移） */
-  warmDistance?: number | null;
-  /** 可选次精英层热启动评测指标（用于后期最优解饱和时区分真实深水精修能力） */
-  warmMidBaseObjective?: number | null;
-  warmMidObjective?: number | null;
-  warmMidDelta?: number | null;
-  warmMidDistance?: number | null;
-  /** 若与主父代源码 SHA-256 逐字节一致则标记为 true，防止零改动个体靠种子噪声误判进步 */
   unchangedFromParent?: boolean;
-  /** 官方多时长阶梯同种子实测得分映射（键如 "R-1"、"R0"） */
-  levelScores?: Record<string, number>;
-  /** 相邻 2 倍时长阶梯的配对缩放收益（正值代表预算翻倍带来净提升） */
-  scalingGain2x?: number | null;
-  /** 统一多核执行器中实测取得的真实最优解（冷启或严格热改，与官方验证共用同一实证账本） */
-  foundryBestObjective?: number | null;
-  /** 统一多核执行器中累计严格热启动改进父解次数 */
   foundryWarmImprovements?: number;
-  /** 统一多核执行器中累计刷新历史全局最优解次数 */
   foundryBestImprovements?: number;
-  /** 遥测口径异常告警（如 moves/iter 异常） */
-  telemetryWarning?: string;
   metrics: Record<string, number>;
-  seedScores: Record<string, number>;
+  seedScores: Record<string, Objectives>;
   codeLines: number;
   diagnosticsSummary: string;
   /** Agent 自建诊断脚本（run_dir/tools/diagnose.ts）产生的补充解剖文本 */
@@ -295,8 +243,7 @@ export type MetaDecisionKind = "continue" | "refresh" | "stop_to_synthesis";
 
 export interface GenerationAudit {
   generation: number;
-  prevBestPrimary: number | null;
-  newBestPrimary: number | null;
+
   primaryImproved: boolean;
   pairedSeedWins: number;
   pairedSeedTotal: number;
@@ -313,6 +260,7 @@ export interface GenerationAudit {
 }
 
 export interface RunSettings {
+  targets: Target[];
   runName: string;
   problem: string;
   /** 总墙钟与可用 CPU 核数共同限定整次求解预算。 */
@@ -337,7 +285,6 @@ export interface RunSettings {
   refreshPatience: number;
   stopPatience: number;
   maxRefreshes: number;
-  improvementEpsilon: number;
   migrationInterval: number;
   codeLineSoftLimit: number;
   codeLineHardLimit: number;

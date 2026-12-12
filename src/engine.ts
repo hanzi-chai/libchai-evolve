@@ -95,7 +95,6 @@ export interface RunOptions {
   refreshPatience?: number;
   stopPatience?: number;
   maxRefreshes?: number;
-  improvementEpsilon?: number;
   migrationInterval?: number;
   codeLineSoftLimit?: number;
   codeLineHardLimit?: number;
@@ -190,10 +189,10 @@ export async function importPriorRuns(
     const pool = new SolutionPool({ runDir: db.runDir, problem: db.problem, poolSize: db.config.poolSize });
     for (let i = 0; i < solFiles.length; i++) {
       const sc = await scoreSolutionFile(db.problem, solFiles[i]);
-      if (sc.valid && sc.objective !== undefined && Number.isFinite(sc.objective)) {
+      if (sc.valid) {
         const adm = pool.admit({
           solutionPath: solFiles[i],
-          objective: sc.objective,
+          objectives: sc.objectives,
           metrics: sc.metrics ?? {},
           sourceRoot: sourceRoots.get(solFiles[i]),
           sourceAlgorithmId: "imported_sol",
@@ -206,7 +205,7 @@ export async function importPriorRuns(
       }
     }
     log(
-      `[跨运行导入·解] 扫描 ${cleanedDirs.length} 个目录共 ${solFiles.length} 个候选解 -> 验算入池 ${importedSolutions} 个（当前最优=${pool.bestObjective ?? "-"}，独立谱系=${pool.distinctBasinCount()}）`,
+      `[跨运行导入·解] 扫描 ${cleanedDirs.length} 个目录共 ${solFiles.length} 个候选解 -> 验算入池 ${importedSolutions} 个（前沿点数=${pool.frontier.length}，独立谱系=${pool.distinctBasinCount()}）`,
     );
   }
 
@@ -221,8 +220,7 @@ export async function importPriorRuns(
     originId: string;
     algorithmName: string;
     srcPath: string;
-    originPrimaryMetric: number | null;
-    originBestObjective: number | null;
+    objectives: ImportedAlgorithmRef["objectives"];
     keyMechanisms: string[];
   }) => {
     if (!fs.existsSync(opts.srcPath)) return;
@@ -250,8 +248,7 @@ export async function importPriorRuns(
       algorithmName: opts.algorithmName || opts.originId,
       codePath: destPath,
       codeLines: countFileLines(destPath),
-      originPrimaryMetric: opts.originPrimaryMetric,
-      originBestObjective: opts.originBestObjective,
+      objectives: opts.objectives,
       keyMechanisms: opts.keyMechanisms.slice(0, 4),
     });
   };
@@ -266,19 +263,12 @@ export async function importPriorRuns(
         if (fStats) prevDb.syncFoundryStats(fStats);
         for (const ind of prevDb.selectPortfolioIndividuals(6)) {
           if (ind.role === "baseline" && prevDb.validIndividuals().length > 1) continue;
-          const bestObj =
-            typeof ind.foundryBestObjective === "number"
-              ? ind.foundryBestObjective
-              : typeof ind.metrics.best_objective === "number"
-                ? ind.metrics.best_objective
-                : null;
           tryAddSolver({
             originRun,
             originId: ind.id,
             algorithmName: ind.algorithmName || ind.islandSlug,
             srcPath: ind.codePath,
-            originPrimaryMetric: ind.primaryMetric,
-            originBestObjective: bestObj,
+            objectives: ind.objectives,
             keyMechanisms: ind.keyMechanisms,
           });
         }
@@ -293,22 +283,12 @@ export async function importPriorRuns(
         originId: "champion",
         algorithmName: `${originRun} 冠军解法`,
         srcPath: champCode,
-        originPrimaryMetric: null,
-        originBestObjective: null,
+        objectives: null,
         keyMechanisms: [],
       });
     }
   }
 
-  // 按历史单点最优、再按历史均值排序，保留最多 12 个不重复历史精英解法
-  collected.sort((a, b) => {
-    const ba = a.originBestObjective ?? Number.POSITIVE_INFINITY;
-    const bb = b.originBestObjective ?? Number.POSITIVE_INFINITY;
-    if (ba !== bb) return ba - bb;
-    const pa = a.originPrimaryMetric ?? Number.POSITIVE_INFINITY;
-    const pb = b.originPrimaryMetric ?? Number.POSITIVE_INFINITY;
-    return pa - pb;
-  });
   db.importedAlgorithms = collected.slice(0, 12);
   if (db.importedAlgorithms.length > 0) {
     db.save();
@@ -381,6 +361,8 @@ export async function initOrResumeRun(
       throw new Error(`无法续跑：缺少 ${path.join(runDir, "state.json")}`);
     }
     const db = IslandDB.load(runDir, problem);
+    if (problem.targets.length && JSON.stringify(problem.targets) !== JSON.stringify(db.problem.targets))
+      throw new Error("续跑目标与保存的配置不一致");
     if (opts.mode) db.config.mode = opts.mode;
     if (opts.maxGenerations !== undefined) {
       db.config.maxGenerations = Math.max(db.config.maxGenerations, opts.maxGenerations);
@@ -439,6 +421,7 @@ export async function initOrResumeRun(
 
   const settings: RunSettings = {
     runName,
+    targets: problem.targets,
     problem: problem.name,
     wallBudgetSecs,
     cores,
@@ -456,7 +439,6 @@ export async function initOrResumeRun(
     refreshPatience: Math.max(1, opts.refreshPatience ?? 2),
     stopPatience: Math.max(1, opts.stopPatience ?? 2),
     maxRefreshes: Math.max(0, opts.maxRefreshes ?? 3),
-    improvementEpsilon: opts.improvementEpsilon ?? 0.25,
     migrationInterval: Math.max(1, opts.migrationInterval ?? 2),
     codeLineSoftLimit: opts.codeLineSoftLimit ?? 2200,
     codeLineHardLimit: opts.codeLineHardLimit ?? 3500,
@@ -639,7 +621,7 @@ function makeEmptyIndividual(
     hypothesis: "",
     keyMechanisms: [],
     agentNotes: "",
-    primaryMetric: null,
+    objectives: null,
     metrics: {},
     seedScores: {},
     codeLines: 0,
@@ -847,7 +829,7 @@ export function planGeneration(
   solutionContext?: SolutionLiveContext,
   stageBudgetSecs?: number,
 ): PlannedBatch {
-  db.captureGenerationStart(gen, solutionContext?.bestObjective ?? null);
+  db.captureGenerationStart(gen);
   const tasks: AgentTask[] = [];
   const individuals: Individual[] = [];
   const genDir = path.join(db.runDir, `gen_${String(gen).padStart(2, "0")}`);
@@ -1161,14 +1143,9 @@ export function finishMetaDirector(
   }
 
   const forceWeakestRefresh = (specs: IslandSpec[]) => {
-    const ranked = [...specs].sort((a, b) => {
-      const ia = db.islandBest(a.idx);
-      const ib = db.islandBest(b.idx);
-      if (!ia && !ib) return 0;
-      if (!ia) return -1;
-      if (!ib) return 1;
-      return db.compareIndividuals(ib, ia);
-    });
+    const ranks = new Map(db.validIndividuals().map((ind, i) => [ind.id, i]));
+    const weakness = (spec: IslandSpec) => ranks.get(db.islandBest(spec.idx)?.id ?? "") ?? Infinity;
+    const ranked = [...specs].sort((a, b) => weakness(b) - weakness(a));
     for (const target of ranked.slice(0, Math.min(2, ranked.length))) {
       target.mode = "refresh";
       target.bornAtGen = gen;
@@ -1276,8 +1253,7 @@ export function finishMetaDirector(
 
   const audit: GenerationAudit = {
     generation: gen,
-    prevBestPrimary: progress.prevBestPrimary,
-    newBestPrimary: progress.newBestPrimary,
+
     primaryImproved: progress.primaryImproved,
     pairedSeedWins: progress.pairedSeedWins,
     pairedSeedTotal: progress.pairedSeedTotal,
@@ -1450,6 +1426,7 @@ function hydrateIndividualsFromDisk(
         ind.keyMechanisms = res.key_mechanisms.map(String);
       }
       if (typeof res.notes === "string") ind.agentNotes = res.notes;
+      if (typeof res.warm_start_id === "string") ind.preferredParentId = res.warm_start_id;
       if (typeof res.candidate_path === "string" && !fs.existsSync(task.candidatePath)) {
         const rp = path.isAbsolute(res.candidate_path)
           ? res.candidate_path
@@ -1524,9 +1501,8 @@ async function registerIndToFoundry(
     id: ind.id,
     name: ind.algorithmName || ind.islandSlug,
     codePath: ind.codePath,
+    preferredParentId: ind.preferredParentId,
     role: roleOverride ?? mapIslandModeToFoundryRole(spec?.mode),
-    evalPrimaryMetric: ind.primaryMetric,
-    evalScalingGain2x: ind.scalingGain2x ?? null,
   });
 }
 
@@ -1543,7 +1519,6 @@ async function registerImportedToFoundry(
       name: `[导入] ${imp.algorithmName}`,
       codePath: imp.codePath,
       role: "general",
-      evalPrimaryMetric: imp.originPrimaryMetric,
     });
     if (ok) registeredSig?.set(imp.id, sig);
   }
@@ -1585,7 +1560,9 @@ export async function runEvolutionWithCLI(
   Object.assign(db, { startedAtMs, deadlineAtMs });
   db.save();
   const remaining = (until: number) => Math.max(0, (until - Date.now()) / 1000);
-  const sprintAt = deadlineAtMs - sched.sprintReserveSecs * 1000;
+  const reviewSecs = Math.min(90, cfg.wallBudgetSecs * 0.05);
+  const searchDeadline = deadlineAtMs - reviewSecs * 1000;
+  const sprintAt = searchDeadline - sched.sprintReserveSecs * 1000;
   const cores = cfg.cores;
   const background = Math.max(0, cores - 1);
   const pool = new SolutionPool({ runDir: db.runDir, problem: db.problem, poolSize: cfg.poolSize });
@@ -1594,7 +1571,7 @@ export async function runEvolutionWithCLI(
     pool,
     workDir: path.join(db.runDir, "foundry"),
     startedAtMs,
-    deadlineAtMs,
+    deadlineAtMs: searchDeadline,
     maxCores: cores,
     initialTargetCores: background,
     baseEvalLevel: cfg.evalBudgetLevel,
@@ -1615,7 +1592,7 @@ export async function runEvolutionWithCLI(
     return {
       poolSummary: pool.formatSummary((Date.now() - startedAtMs) / 1000, 5),
       bestSolutionPath: best?.filePath,
-      bestObjective: best?.objective ?? null,
+      representativeObjectives: best?.objectives,
       bestSolutionDiag: best ? await runCustomDiagnoseTool(db, best.filePath) : "",
       foundryStats: foundry.formatStatsForPrompt(),
       remainingWallSecs: remaining(deadlineAtMs),
@@ -1673,11 +1650,11 @@ export async function runEvolutionWithCLI(
     foundry.setTargetCores(cores);
     const hardEnd = Math.min(until, Date.now() + sched.harvestMaxSecs * 1000);
     let end = Math.min(hardEnd, Date.now() + sched.harvestBaseSecs * 1000);
-    let last = pool.bestObjective;
+    let last = pool.improvements.length;
     while (remaining(end) > 0) {
       await Bun.sleep(Math.min(3000, remaining(end) * 1000));
-      if (pool.bestObjective !== last) {
-        last = pool.bestObjective;
+      if (pool.improvements.length !== last) {
+        last = pool.improvements.length;
         end = Math.min(hardEnd, Math.max(end, Date.now() + sched.harvestBaseSecs * 500));
       }
     }
@@ -1769,7 +1746,7 @@ export async function runEvolutionWithCLI(
     if (!foundry.algorithmCount)
       throw new Error("本次运行没有可执行的合法求解器，详见各阶段 Agent 日志与验证报告。");
     phase(
-      `终局全核求解，剩余 ${formatDurationSecs(remaining(deadlineAtMs))}，当前纪录 ${pool.bestObjective ?? "—"}`,
+      `终局全核求解，剩余 ${formatDurationSecs(remaining(deadlineAtMs))}，前沿点数 ${pool.frontier.length}`,
     );
     foundry.setTargetCores(cores, true);
     if (!foundry.isRunning) await foundry.start();
@@ -1785,10 +1762,48 @@ export async function runEvolutionWithCLI(
   }
   const best = pool.bestSolution();
   if (!best) throw new Error("墙钟截止，解池尚无通过官方验算的解。");
-  const checked = await scoreSolutionFile(db.problem, pool.championArtifactPath);
-  if (!checked.valid || checked.objective !== best.objective) throw new Error("最终冠军解的独立复核不一致。");
+  if (pool.frontier.length > 1) {
+    const workDir = path.join(db.runDir, "recommendation");
+    ensureDir(workDir);
+    const resultFile = path.join(workDir, "decision.json");
+    const promptPath = path.join(workDir, "prompt.md");
+    const prompt = `根据本次目标方向与软参考值 ${JSON.stringify(db.problem.targets)}，从 ${pool.poolPath} 的 frontier 中选择一个实际解。默认各项目标越小越好。阅读各项实测值，解释推荐此折中的理由。返回 JSON 对象，id 为现存解 ID，reason 为中文理由。可写入 ${resultFile}。`;
+    fs.writeFileSync(promptPath, prompt);
+    const [out] = await runner.runBatch(
+      [
+        {
+          taskId: "recommendation",
+          role: "推荐前沿解",
+          agentName: cfg.metaAgent,
+          cwd: workDir,
+          workDir,
+          prompt,
+          promptPath,
+          resultFile,
+          candidatePath: resultFile,
+          schema: {
+            type: "object",
+            properties: { id: { type: "string" }, reason: { type: "string" } },
+            required: ["id", "reason"],
+            additionalProperties: false,
+          },
+        },
+      ],
+      signalUntil(deadlineAtMs),
+    );
+    if (
+      out.ok &&
+      typeof out.data.id === "string" &&
+      typeof out.data.reason === "string" &&
+      out.data.reason.trim() &&
+      pool.frontier.some((p) => p.id === out.data.id)
+    )
+      pool.recommend(out.data.id, out.data.reason);
+    else log(`未获得有效推荐，已保留全部实测前沿。 ${out.error}`);
+  }
+  await pool.recheck();
   db.runCompleted = true;
-  db.stopReason = `墙钟预算结束，最终独立验算得分 ${checked.objective}。`;
+  db.stopReason = `完成全前沿独立复核，共 ${pool.frontier.length} 个向量。`;
   db.syncChampionFiles();
   save();
   return db;
@@ -1885,11 +1900,11 @@ export async function runStandaloneSolve(opts: {
     const sp = path.resolve(initPaths[i]);
     if (!fs.existsSync(sp)) continue;
     const sc = await scoreSolutionFile(opts.problem, sp);
-    if (sc.valid && sc.objective !== undefined && Number.isFinite(sc.objective)) {
+    if (sc.valid) {
       pool.admit({
         solutionPath: sp,
         sourceRoot: sourceRoots.get(sp),
-        objective: sc.objective,
+        objectives: sc.objectives,
         metrics: sc.metrics ?? {},
         sourceAlgorithmId: "init_seed",
         sourceAlgorithmName: path.basename(sp),
@@ -1928,7 +1943,7 @@ export async function runStandaloneSolve(opts: {
   const progressTimer = setInterval(() => {
     const s = foundry.getSummary();
     log(
-      `  [多核求解心跳] 已过 ${formatDurationSecs((Date.now() - startedAtMs) / 1000)} / 剩余 ${formatDurationSecs(foundry.remainingWallSecs())} | 历史最优=${pool.bestObjective ?? "-"} | 在池=${pool.size} | 累计求解=${s.totalWorkersRuns} 次`,
+      `  [多核求解心跳] 已过 ${formatDurationSecs((Date.now() - startedAtMs) / 1000)} / 剩余 ${formatDurationSecs(foundry.remainingWallSecs())} | 前沿点数=${pool.frontier.length} | 在池=${pool.size} | 累计求解=${s.totalWorkersRuns} 次`,
     );
   }, 60_000);
 
@@ -1939,11 +1954,12 @@ export async function runStandaloneSolve(opts: {
     clearInterval(progressTimer);
   }
 
+  await pool.recheck();
   writeJsonAtomic(path.join(outDir, "solve_summary.json"), {
     problem: opts.problem.name,
     cores: opts.cores,
     wallBudgetSecs: opts.wallBudgetSecs,
-    bestObjective: pool.bestObjective,
+    frontier: pool.frontier,
     championArtifactPath: pool.championArtifactPath,
     summary,
   });

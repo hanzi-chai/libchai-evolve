@@ -39,7 +39,7 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 
 ## 3. 求解器契约与官方客观评分
 
-- **求解语言与执行限制**：候选文件为完整的单文件纯 `std` Rust 程序（`solver.rs`，含 `fn main()`），零外部 crate，**严格单核串行（`--threads 1`，禁止 `std::thread` 等多线程 API）**。
+- **求解语言与执行限制**：候选文件为完整的单文件 Rust 程序（`solver.rs`，含 `fn main()`），可使用标准库、`serde_json` 和 `serde`，**严格单核串行（`--threads 1`，禁止 `std::thread` 等多线程 API）**。
 - **统一命令行协议**：框架编译 `solver.rs` 后，按以下参数调用生成的可执行文件：
 
   ```bash
@@ -53,14 +53,14 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
     ```json
     {
       "elapsed_secs": 59.82,
-      "reported_objective": 123,
+      "reported_objectives": {"total_collisions": 123},
       "iterations": 1000000,
       "moves_evaluated": 25000000,
       "trajectory": [[0.1, 450], [1.2, 210], [58.4, 123]]
     }
     ```
 
-    其中 `trajectory` 为 `[经过秒数, 当前最优总选重]` 数组；若提供了 `reported_objective`，框架会自动核验其与官方独立验算值完全一致。
+    其中 `trajectory` 为 `[经过秒数, 当前最优总选重]` 数组；若提供了 `reported_objectives`，框架会自动核验其与官方独立验算值完全一致。
 
 - **时间预算**：单次运行时间预算由 `--time-budget` 给定（正式验收为 **60 秒**，多随机种子取均值），以框架外部墙钟计时与硬超时强杀为唯一权威裁判。
 - **独立客观评分与验证**：框架（`bun src/cli.ts verify nile --algorithm <solver.rs>`）负责临时目录隔离编译、按指定种子与单核预算运行；随后调用本问题只读评分模块 [score.ts](./score.ts) 核验解文件约束并从原始 `拆分表.txt` 独立重算精确选重数 $J(\phi)$。也可使用 `bun src/cli.ts score nile <solution.json>` 单独验算任意映射文件。

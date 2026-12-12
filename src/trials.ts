@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+import type { Objectives } from "./objectives.ts";
+
 export type TrialMode = "cold" | "warm";
 export type TrialSource = "official" | "foundry";
 
@@ -14,12 +16,11 @@ export interface TrialRecord {
   seed: number;
   budgetSecs: number;
   wallSecs: number;
-  objective: number | null;
+  objectives: Objectives | null;
   parentId?: string;
   mateId?: string;
   donorIds?: string[];
-  parentObjective?: number;
-  referenceObjective?: number;
+  parentObjectives?: Objectives;
   admitted?: boolean;
   newBest?: boolean;
   threads?: number;

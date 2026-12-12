@@ -8,7 +8,7 @@ import { IslandDB } from "./archive.ts";
 import { AgentRegistry, CLIBatchRunner, workflowRegistry } from "./backends.ts";
 import { runEvolutionWithCLI, runStandaloneSolve } from "./engine.ts";
 import { listProblems, loadProblem } from "./problem.ts";
-import { existingSolutionPath, scoreSolutionFile } from "./solution.ts";
+import { SOLUTION_FILENAME, scoreSolutionFile } from "./solution.ts";
 import type { EvolutionMode, PersistedState, SolutionPoolState } from "./types.ts";
 import {
   formatDurationSecs,
@@ -36,6 +36,9 @@ function printHelp(): void {
   report <run_dir>              重新生成并打印某次运行的 EVOLUTION_REPORT.md
   step run [选项]              由外部 Agent 执行相同的限时演化流程（JSONL 协议）
 
+目标选项（run、solve、verify、score 通用）:
+  --targets <指标[:min|max]=参考值,...>  选择目标、方向与软参考值，默认最小化全部 objectives
+
 常用 \`verify\` 选项:
   --algorithm <file>            待验证的候选算法文件路径（必填，别名 --candidate）
   --time-budget <log2_csv>      以 1 分钟为零点 R0 的 2 进制对数时间级别（60*2^k 秒，如 -3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m；支持逗号分隔多时长如 -2,-1,0，默认 0）
@@ -44,7 +47,7 @@ function printHelp(): void {
   --seed-concurrency <N>        多种子并行验证度（默认 1）
   --init <file>                 可选，传入初始解文件验证 --init 热启动精修能力
   --json-out <file>             可选，输出完整 JSON 验证报告路径
-  --save-artifact <file>        可选，保存最优种子解文件路径（别名 --save-mapping）
+  --save-artifact <file>        可选，保存一个前沿代表解，并将逐种子解存至同名 .seeds 目录（别名 --save-mapping）
   --no-policy                   可选，跳过候选代码静态合规策略检查
 
 常用 \`run\` 选项:
@@ -63,7 +66,6 @@ function printHelp(): void {
       --refresh-patience <K>    连续多少代无统计显著进展触发强制范式换血（默认 2）
       --stop-patience <K>       换血后连续多少代无进展且新颖度低则自适应收敛（默认 2）
       --max-refreshes <R>       单次运行最多允许的强制范式换血次数（默认 3）
-      --epsilon <val>           配对复核候选时的接近阈值（默认 0.25）
       --migration-interval <K>  跨岛迁入间隔代数（默认 2，避免过早趋同）
       --line-soft-limit <N>     反膨胀代码行数软上限（默认 2200）
       --line-hard-limit <N>     反膨胀代码行数硬上限，超出直接拒收（默认 3500）
@@ -83,7 +85,7 @@ function printHelp(): void {
       --synthesis-variants <N>  最终融合候选变体数量（默认 2）
       --agents-config <path>    自定义 agents.json 或 agents.ts 路径
       --no-synthesis            跳过最终跨岛融合阶段
-      --no-ledger               不写入 results/<problem>/experiments.tsv 台账
+      --no-ledger               不写入 results/<problem>/experiments.jsonl 台账
 
 常用 \`solve\` 选项:
   --algorithms <csv>            逗号分隔的一个或多个候选求解器文件路径（别名 --algorithm）
@@ -156,6 +158,7 @@ async function cmdVerify(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: {
       problem: { type: "string", short: "p" },
+      targets: { type: "string" },
       algorithm: { type: "string" },
       candidate: { type: "string" },
       "time-budget": { type: "string" },
@@ -179,7 +182,7 @@ async function cmdVerify(argv: string[]): Promise<number> {
     throw new Error("缺少必填参数：--algorithm <file>");
   }
 
-  const problem = await loadProblem(problemRef);
+  const problem = await loadProblem(problemRef, values.targets);
   const rawLevels = parseLogBudgetLevels(values["time-budget"] ?? "0");
   const uniqueLevels = Array.from(new Set(rawLevels)).sort((a, b) => a - b);
   const primaryLevel = uniqueLevels[uniqueLevels.length - 1];
@@ -220,6 +223,7 @@ async function cmdVerify(argv: string[]): Promise<number> {
     seedConcurrency: Number.isFinite(seedConcurrency) && seedConcurrency >= 1 ? seedConcurrency : 1,
     initSolutionPath: values.init ? path.resolve(values.init) : null,
     saveArtifactTo: saveTarget ? path.resolve(saveTarget) : null,
+    collectAllArtifactsDir: saveTarget ? path.resolve(saveTarget) + ".seeds" : undefined,
     checkPolicy: !values["no-policy"],
   });
 
@@ -236,6 +240,7 @@ async function cmdScore(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: {
       problem: { type: "string", short: "p" },
+      targets: { type: "string" },
     },
   });
   const problemRef = values.problem || positionals[0];
@@ -244,7 +249,7 @@ async function cmdScore(argv: string[]): Promise<number> {
     throw new Error("用法：score <problem> <solution_file>");
   }
 
-  const problem = await loadProblem(problemRef);
+  const problem = await loadProblem(problemRef, values.targets);
   const res = await scoreSolutionFile(problem, solutionRef);
   if (!res.valid) {
     console.error(`解非法：${res.error ?? "未知错误"}`);
@@ -256,6 +261,7 @@ async function cmdScore(argv: string[]): Promise<number> {
 
 /** `run` 与 `step init` 共用的演化运行参数表 */
 const SHARED_RUN_CLI_OPTIONS = {
+  targets: { type: "string" as const },
   problem: { type: "string" as const, short: "p" },
   "wall-budget": { type: "string" as const },
   cores: { type: "string" as const },
@@ -275,7 +281,6 @@ const SHARED_RUN_CLI_OPTIONS = {
   "refresh-patience": { type: "string" as const },
   "stop-patience": { type: "string" as const },
   "max-refreshes": { type: "string" as const },
-  epsilon: { type: "string" as const },
   "migration-interval": { type: "string" as const },
   "line-soft-limit": { type: "string" as const },
   "line-hard-limit": { type: "string" as const },
@@ -322,7 +327,6 @@ function buildRunOptionsFromValues(
     refreshPatience: num("refresh-patience"),
     stopPatience: num("stop-patience"),
     maxRefreshes: num("max-refreshes"),
-    improvementEpsilon: num("epsilon"),
     migrationInterval: num("migration-interval"),
     codeLineSoftLimit: num("line-soft-limit"),
     codeLineHardLimit: num("line-hard-limit"),
@@ -354,7 +358,7 @@ async function cmdRun(argv: string[], external = false): Promise<number> {
   if (!values.problem) {
     throw new Error("缺少必填参数：--problem <name|dir>");
   }
-  const problem = await loadProblem(values.problem);
+  const problem = await loadProblem(values.problem, values.targets);
   const bridge = external ? workflowRegistry(Number(values["timeout-scale"] ?? 1)) : undefined;
   const reg = bridge?.registry ?? (await AgentRegistry.load(values["agents-config"]));
   const log = external ? console.error : console.log;
@@ -396,7 +400,7 @@ async function cmdRun(argv: string[], external = false): Promise<number> {
         type: "done",
         runDir: db.runDir,
         reportPath: db.reportPath,
-        bestObjective: state?.bestObjective ?? null,
+        frontier: state?.frontier ?? [],
       }),
     );
     return 0;
@@ -412,14 +416,16 @@ async function cmdRun(argv: string[], external = false): Promise<number> {
     `已完成代数: ${db.completedGenerations} / 上限 ${db.config.maxGenerations} | 换血次数: ${db.refreshCount}`,
   );
   if (db.stoppedEarly) console.log(`自适应停止: ${db.stopReason}`);
-  if (poolState && poolState.bestObjective !== null && poolState.solutions.length > 0) {
+  if (poolState?.frontier.length) {
     const bestSol =
-      poolState.solutions.find((s) => s.id === poolState.bestSolutionId) ?? poolState.solutions[0];
-    const solutionPath = existingSolutionPath(path.join(db.runDir, "champion"));
+      poolState.frontier.find((s) => s.id === poolState.bestSolutionId) ?? poolState.frontier[0];
+    const solutionPath = path.join(db.runDir, "champion", SOLUTION_FILENAME);
     console.log(
-      `全局最优解: ${bestSol.objective}（${bestSol.id} | 来源=${bestSol.sourceAlgorithmId}/${bestSol.sourceMode} | @${formatDurationSecs(bestSol.elapsedWallSecs)}）`,
+      `前沿代表解: ${JSON.stringify(bestSol.objectives)}（${bestSol.id} | 来源=${bestSol.sourceAlgorithmId}/${bestSol.sourceMode} | @${formatDurationSecs(bestSol.elapsedWallSecs)}）`,
     );
-    console.log(`冠军解文件: ${solutionPath}`);
+    console.log(`代表解文件: ${solutionPath}`);
+    console.log(`实测前沿 ${poolState.frontier.length} 个向量，详见 solutions/pool.json`);
+    if (poolState.recommendation) console.log(`推荐理由：${poolState.recommendation.reason}`);
     const producerCode = path.join(db.runDir, "champion", `best_${problem.candidateFilename}`);
     if (fs.existsSync(producerCode)) console.log(`产出该解的求解器: ${producerCode}`);
     if (db.foundrySummary) {
@@ -446,6 +452,7 @@ async function cmdSolve(argv: string[]): Promise<number> {
     options: {
       problem: { type: "string", short: "p" },
       algorithms: { type: "string" },
+      targets: { type: "string" },
       algorithm: { type: "string" },
       "from-run": { type: "string" },
       "init-from-run": { type: "string" },
@@ -464,7 +471,7 @@ async function cmdSolve(argv: string[]): Promise<number> {
       "用法：solve <problem> [--algorithms a.rs,b.rs | --from-run <run_dir>] --cores 16 --wall-budget 1h",
     );
   }
-  const problem = await loadProblem(problemRef);
+  const problem = await loadProblem(problemRef, values.targets);
   const algoCsv = values.algorithms || values.algorithm || "";
   const algorithmPaths = algoCsv
     .split(",")
@@ -504,9 +511,10 @@ async function cmdSolve(argv: string[]): Promise<number> {
   console.log(`输出目录:   ${res.outDir}`);
   if (best) {
     console.log(
-      `全局最优解: ${best.objective}（${best.id} | 来源=${best.sourceAlgorithmId}/${best.sourceMode} | @${formatDurationSecs(best.elapsedWallSecs)}）`,
+      `前沿代表解: ${JSON.stringify(best.objectives)}（${best.id} | 来源=${best.sourceAlgorithmId}/${best.sourceMode} | @${formatDurationSecs(best.elapsedWallSecs)}）`,
     );
-    console.log(`冠军解文件: ${res.pool.championArtifactPath}`);
+    console.log(`代表解文件: ${res.pool.championArtifactPath}`);
+    console.log(`实测前沿 ${res.pool.frontier.length} 个向量，详见 ${res.pool.poolPath}`);
   }
   console.log(
     `求解统计:   ${res.summary.totalWorkersRuns} 次任务 | 累计 CPU ${formatDurationSecs(res.summary.totalCpuSecs)} | 在池 ${res.pool.size} 个不同盆地解`,

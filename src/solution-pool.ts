@@ -9,7 +9,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { parseSolution, SOLUTION_FILENAME } from "./solution.ts";
+import { dominance, equalObjectives, type Objectives, rankByFront } from "./objectives.ts";
+import { parseSolution, SOLUTION_FILENAME, scoreSolutionFile } from "./solution.ts";
 import type {
   ProblemConfig,
   Solution,
@@ -105,7 +106,7 @@ export function computeSolutionFileDistance(pathA: string, pathB: string): numbe
 
 export interface AdmitSolutionOptions {
   solutionPath: string;
-  objective: number;
+  objectives: Objectives;
   metrics: Record<string, number>;
   sourceAlgorithmId: string;
   sourceAlgorithmName: string;
@@ -122,7 +123,6 @@ export interface AdmitSolutionResult {
   isNewBest: boolean;
   duplicate: boolean;
   record?: SolutionRecord;
-  previousBestObjective: number | null;
 }
 
 export class SolutionPool {
@@ -134,7 +134,6 @@ export class SolutionPool {
   readonly championArtifactPath: string;
   readonly championMetaPath: string;
   readonly poolSize: number;
-  readonly eliteSlots: number;
   private readonly crowdingOverride?: number;
   private coldDistances: number[] = [];
   private warmDistances: number[] = [];
@@ -145,7 +144,8 @@ export class SolutionPool {
   totalEvaluated = 0;
   totalAdmitted = 0;
   bestSolutionId: string | null = null;
-  bestObjective: number | null = null;
+  frontier: SolutionRecord[] = [];
+  recommendation?: { id: string; reason: string };
   lastImprovedWallSecs = 0;
   solutions: SolutionRecord[] = [];
   improvements: SolutionImprovementEvent[] = [];
@@ -165,7 +165,6 @@ export class SolutionPool {
     this.runDir = path.resolve(opts.runDir);
     this.problem = opts.problem;
     this.poolSize = Math.max(4, opts.poolSize ?? 24);
-    this.eliteSlots = Math.max(2, Math.min(this.poolSize - 1, Math.ceil(this.poolSize * 0.7)));
     this.crowdingOverride = opts.minCrowdingDistance;
     this.maxPerBasin = Math.max(2, Math.min(3, Math.floor(this.poolSize / 6)));
     this.solutionsDir = path.join(this.runDir, "solutions");
@@ -176,8 +175,8 @@ export class SolutionPool {
     ensureDir(this.solutionsDir);
     ensureDir(this.activePoolDir);
     this.loadIfExists();
-    const best = this.solutions[0];
-    if (best && !fs.existsSync(this.championArtifactPath)) this.syncChampionSolution(best);
+    const best = this.bestSolution();
+    if (best) this.syncChampionSolution(best);
     this.syncActivePoolDir();
   }
 
@@ -187,7 +186,14 @@ export class SolutionPool {
     this.totalEvaluated = Number(raw.totalEvaluated ?? 0);
     this.totalAdmitted = Number(raw.totalAdmitted ?? 0);
     this.bestSolutionId = raw.bestSolutionId ?? null;
-    this.bestObjective = typeof raw.bestObjective === "number" ? raw.bestObjective : null;
+    if (JSON.stringify(raw.targets) !== JSON.stringify(this.problem.targets))
+      throw new Error("解池的目标配置与本次运行不一致");
+    this.frontier = raw.frontier.map((s) => {
+      const filePath = localArtifact(this.solutionsDir, path.basename(s.filePath));
+      if (!filePath) throw new Error(`前沿解文件缺失：${s.id}`);
+      return { ...s, filePath };
+    });
+    this.recommendation = raw.recommendation;
     this.lastImprovedWallSecs = Number(raw.lastImprovedWallSecs ?? 0);
     this.solutions = [];
     for (const rec of raw.solutions ?? []) {
@@ -207,8 +213,7 @@ export class SolutionPool {
     this.improvements = Array.isArray(raw.improvements) ? raw.improvements : [];
     this.seqCounter = this.totalAdmitted;
     this.sortSolutions();
-    this.bestSolutionId = this.solutions[0]?.id ?? null;
-    this.bestObjective = this.solutions[0]?.objective ?? null;
+
     for (const s of this.solutions) {
       this.getSignature(s);
       if (s.hash) this.knownHashes.add(s.hash);
@@ -229,13 +234,16 @@ export class SolutionPool {
   save(): void {
     ensureDir(this.solutionsDir);
     writeJsonAtomic(this.poolPath, {
-      schemaVersion: 2,
+      schemaVersion: 3,
       problemName: this.problem.name,
       poolSize: this.poolSize,
       totalEvaluated: this.totalEvaluated,
       totalAdmitted: this.totalAdmitted,
       bestSolutionId: this.bestSolutionId,
-      bestObjective: this.bestObjective,
+      targets: this.problem.targets,
+      frontier: this.frontier,
+      frontierSize: this.frontier.length,
+      recommendation: this.recommendation,
       lastImprovedWallSecs: this.lastImprovedWallSecs,
       solutions: this.solutions,
       improvements: this.improvements,
@@ -248,12 +256,7 @@ export class SolutionPool {
   }
 
   private sortSolutions(): void {
-    this.solutions.sort((a, b) => {
-      const oa = a.objective;
-      const ob = b.objective;
-      if (oa !== ob) return oa - ob;
-      return a.elapsedWallSecs - b.elapsedWallSecs || a.id.localeCompare(b.id);
-    });
+    this.solutions = rankByFront(this.solutions, (s) => s.objectives, this.problem.targets);
   }
 
   private getSignature(rec: SolutionRecord): ParsedSolutionSignature {
@@ -270,7 +273,7 @@ export class SolutionPool {
   }
 
   bestSolution(): SolutionRecord | null {
-    return this.solutions.length > 0 ? this.solutions[0] : null;
+    return this.frontier.find((s) => s.id === this.bestSolutionId) ?? this.frontier[0] ?? null;
   }
 
   /** 冷样本与最近入池的独立冷起点比较，热样本取已知父子距离。只采集有位移的解。 */
@@ -309,9 +312,9 @@ export class SolutionPool {
 
   /** 将经官方评分器验算合法的候选解尝试纳入多样化精英解池 */
   admit(opts: AdmitSolutionOptions): AdmitSolutionResult {
-    const prevBest = this.bestObjective;
+    const targets = this.problem.targets;
     if (!fs.existsSync(opts.solutionPath)) {
-      return { admitted: false, isNewBest: false, duplicate: false, previousBestObjective: prevBest };
+      return { admitted: false, isNewBest: false, duplicate: false };
     }
 
     this.totalEvaluated += 1;
@@ -319,12 +322,16 @@ export class SolutionPool {
     const hash = sha256Hex(normalized);
     const rejected = (duplicate = false): AdmitSolutionResult => {
       this.save();
-      return { admitted: false, isNewBest: false, duplicate, previousBestObjective: prevBest };
+      return { admitted: false, isNewBest: false, duplicate };
     };
-    if (this.solutions.some((s) => s.hash === hash)) return rejected(true);
+    if (this.knownHashes.has(hash)) return rejected(true);
     const candSig = parseSignature(normalized);
     this.observeDistance(opts, candSig);
-    const isNewBest = this.bestObjective === null || opts.objective < this.bestObjective;
+    const isNewBest = !this.frontier.some(
+      (p) =>
+        dominance(p.objectives, opts.objectives, targets) < 0 ||
+        equalObjectives(p.objectives, opts.objectives),
+    );
 
     // 推断候选解的谱系根：热启动默认继承父解谱系根，杜绝单一父解及其变体（哪怕重标号）洗空整个解池
     const parentRoot = opts.parentSolutionId
@@ -341,7 +348,8 @@ export class SolutionPool {
         nearestIdx = i;
       }
     }
-    if (nearestDist === 0 && opts.objective === this.solutions[nearestIdx].objective) return rejected(true);
+    if (nearestDist === 0 && equalObjectives(opts.objectives, this.solutions[nearestIdx].objectives))
+      return rejected(true);
 
     // 谱系是独立的名额单位。冷启仅在有证据时归入最近盆地，热启始终归于父谱系。
     const nearest = this.solutions[nearestIdx];
@@ -352,48 +360,29 @@ export class SolutionPool {
       (idx, i) => (idx < 0 || distances[i] < distances[idx] ? i : idx),
       -1,
     );
-    if (near >= 0 && distances[near] <= this.minCrowdingDistance) {
-      if (opts.objective < this.solutions[near].objective) replaceIndex = near;
-      else return rejected();
+    if (isNewBest) {
+      replaceIndex = sameBasinIndices.length >= this.maxPerBasin ? near : this.solutions.length;
+    } else if (near >= 0 && distances[near] <= this.minCrowdingDistance) {
+      if (dominance(opts.objectives, this.solutions[near].objectives, targets) >= 0) return rejected();
+      replaceIndex = near;
     } else if (sameBasinIndices.length >= this.maxPerBasin) {
-      // 同谱系/同邻域盆地已达席位上限：仅允许严格优于该盆地最弱代表并原地升级，绝不挤占其他独立盆地
-      let worstIdx = sameBasinIndices[0];
-      for (const idx of sameBasinIndices) {
-        if (this.solutions[worstIdx].objective < this.solutions[idx].objective) {
-          worstIdx = idx;
-        }
-      }
-      if (opts.objective < this.solutions[worstIdx].objective) {
-        replaceIndex = worstIdx;
-      } else {
-        return rejected();
-      }
+      replaceIndex =
+        sameBasinIndices.findLast(
+          (i) => dominance(opts.objectives, this.solutions[i].objectives, targets) < 0,
+        ) ?? -1;
+      if (replaceIndex < 0) return rejected();
     } else if (this.solutions.length < this.poolSize) {
       replaceIndex = this.solutions.length;
     } else {
-      // 前排按目标保留。其余席位中，删除与任一更优（或同分在先）代表最接近的解。
-      const ranked = [
-        ...this.solutions.map((s, idx) => ({ idx, objective: s.objective, sig: this.getSignature(s) })),
-        { idx: -1, objective: opts.objective, sig: candSig },
-      ].sort((a, b) => a.objective - b.objective);
-      let smallestGap = Infinity;
-      for (let i = this.eliteSlots; i < ranked.length; i++) {
-        let gap = Infinity;
-        for (let j = 0; j < i; j++) {
-          gap = Math.min(gap, computeSolutionDistance(ranked[i].sig, ranked[j].sig));
-        }
-        if (gap <= smallestGap) {
-          smallestGap = gap;
-          replaceIndex = ranked[i].idx;
-        }
-      }
+      replaceIndex = this.solutions.findLastIndex(
+        (p) => dominance(opts.objectives, p.objectives, targets) < 0,
+      );
       if (replaceIndex < 0) return rejected();
     }
 
     this.seqCounter += 1;
     this.totalAdmitted += 1;
-    const objTag = String(opts.objective).replace(/[^0-9a-zA-Z.-]/g, "_");
-    const id = `sol_${String(this.seqCounter).padStart(4, "0")}_${objTag}`;
+    const id = `sol_${String(this.seqCounter).padStart(6, "0")}`;
     const destPath = path.join(this.solutionsDir, `${id}.json`);
     fs.copyFileSync(opts.solutionPath, destPath);
 
@@ -404,7 +393,7 @@ export class SolutionPool {
     }
     const rec: SolutionRecord = {
       id,
-      objective: opts.objective,
+      objectives: opts.objectives,
       metrics: { ...opts.metrics },
       filePath: destPath,
       hash,
@@ -426,28 +415,51 @@ export class SolutionPool {
       this.sigCache.delete(this.solutions[replaceIndex].id);
       this.solutions[replaceIndex] = rec;
     }
-    this.sortSolutions();
-
-    const top = this.solutions[0];
-    this.bestSolutionId = top.id;
-    this.bestObjective = top.objective;
     if (isNewBest) {
+      const previous = this.bestSolution();
+      this.frontier = this.frontier.filter((p) => dominance(rec.objectives, p.objectives, targets) >= 0);
+      this.frontier.push(rec);
+      if (!previous || !this.frontier.includes(previous)) {
+        this.bestSolutionId = rec.id;
+        this.recommendation = undefined;
+        this.syncChampionSolution(rec);
+      }
       this.lastImprovedWallSecs = rec.elapsedWallSecs;
       this.improvements.push({
         elapsedWallSecs: rec.elapsedWallSecs,
-        objective: rec.objective,
-        solutionId: rec.id,
+        objectives: rec.objectives,
+        solutionId: id,
         algorithmId: rec.sourceAlgorithmId,
         algorithmName: rec.sourceAlgorithmName,
         mode: rec.sourceMode,
         timestamp: rec.foundAt,
       });
-      this.syncChampionSolution(top);
+    }
+    this.sortSolutions();
+    if (this.solutions.length > this.poolSize) {
+      // 活跃热启动池有容量上限，完整前沿独立保存。优先保留结构差异大的点。
+      const eligible = this.solutions.filter((p) => p.id !== this.bestSolutionId);
+      const layer = eligible.filter(
+        (p) => !eligible.some((q) => dominance(p.objectives, q.objectives, targets) < 0),
+      );
+      const drop = layer.reduce(
+        (worst, p) => {
+          const distance = Math.min(
+            ...this.solutions
+              .filter((q) => q.id !== p.id)
+              .map((q) => computeSolutionDistance(this.getSignature(p), this.getSignature(q))),
+          );
+          return distance < worst.distance ? { p, distance } : worst;
+        },
+        { p: layer[0], distance: Infinity },
+      ).p;
+      this.solutions = this.solutions.filter((p) => p.id !== drop.id);
+      this.sigCache.delete(drop.id);
     }
 
     this.syncActivePoolDir();
     this.save();
-    return { admitted: true, isNewBest, duplicate: false, record: rec, previousBestObjective: prevBest };
+    return { admitted: true, isNewBest, duplicate: false, record: rec };
   }
 
   syncActivePoolDir(): void {
@@ -483,57 +495,23 @@ export class SolutionPool {
   }
 
   sampleForWarmStart(strategy: "best" | "tournament" | "diverse", sprintMode = false): SolutionRecord | null {
-    const n = this.solutions.length;
-    if (n === 0) return null;
-    if (n === 1 || strategy === "best") return this.solutions[0];
-    if (strategy === "tournament") {
-      const span = sprintMode ? Math.min(n, 4) : n;
-      let picked = this.solutions[Math.floor(Math.random() * span)];
-      for (let k = 0; k < 2; k++) {
-        const cand = this.solutions[Math.floor(Math.random() * span)];
-        if (cand.objective < picked.objective) picked = cand;
-      }
-      return picked;
-    }
-    if (n > this.eliteSlots && Math.random() < 0.65) {
-      return this.solutions[this.eliteSlots + Math.floor(Math.random() * (n - this.eliteSlots))];
-    }
-    return this.solutions[Math.floor(Math.random() * n)];
-  }
-
-  topContributorAlgorithmIds(topK = 3): Set<string> {
-    const out = new Set<string>();
-    for (const s of this.solutions.slice(0, Math.max(1, topK))) {
-      if (s.sourceAlgorithmId) out.add(s.sourceAlgorithmId);
-    }
-    return out;
-  }
-
-  coldWarmBestBreakdown(): { coldBest: SolutionRecord | null; warmBest: SolutionRecord | null } {
-    let coldBest: SolutionRecord | null = null;
-    let warmBest: SolutionRecord | null = null;
-    for (const s of this.solutions) {
-      if (s.sourceMode === "warm") {
-        if (!warmBest || s.objective < warmBest.objective) warmBest = s;
-      } else if (!coldBest || s.objective < coldBest.objective) {
-        coldBest = s;
-      }
-    }
-    return { coldBest, warmBest };
+    if (strategy === "best") return this.bestSolution();
+    const candidates = strategy === "tournament" || sprintMode ? this.frontier : this.solutions;
+    return candidates[Math.floor(Math.random() * candidates.length)] ?? null;
   }
 
   sampleMidTierForWarmEval(): SolutionRecord | null {
-    const best = this.bestSolution();
-    if (!best || this.solutions.length < 2) return null;
-    const worse = this.solutions.filter((s) => best.objective < s.objective);
-    if (worse.length === 0) return null;
-    return worse[Math.min(worse.length - 1, Math.floor(worse.length * 0.45))];
+    const candidates = this.solutions.filter((s) => s.id !== this.bestSolutionId);
+    return candidates[Math.floor(candidates.length / 2)] ?? null;
   }
 
   /** 为给定主父解优先挑选「不同谱系根且原始结构距离最远」的异盆地配偶解 */
   sampleDistinctMate(primaryId: string): SolutionRecord | null {
     if (this.solutions.length < 2) return null;
-    const primary = this.solutions.find((s) => s.id === primaryId) ?? this.solutions[0];
+    const primary =
+      this.frontier.find((s) => s.id === primaryId) ??
+      this.solutions.find((s) => s.id === primaryId) ??
+      this.solutions[0];
     const pRoot = primary.rootBasinId ?? primary.id;
     const primarySig = this.getSignature(primary);
     const others = this.solutions
@@ -570,33 +548,27 @@ export class SolutionPool {
   }
 
   formatSummary(nowWallSecs: number, maxRows = 6): string {
-    const best = this.bestSolution();
-    if (!best) return "（解池为空，尚未获得有效解）";
-    const stagnantSecs = Math.max(0, nowWallSecs - this.lastImprovedWallSecs);
-    const avgDist = this.averagePairwiseDistance();
-    const worstObj = this.solutions[this.solutions.length - 1]?.objective;
-    const { coldBest, warmBest } = this.coldWarmBestBreakdown();
-    const cwTag =
-      coldBest || warmBest
-        ? ` | 冷启最优=${coldBest ? `${coldBest.objective}(${coldBest.sourceAlgorithmId})` : "-"} / 热启最优=${warmBest ? `${warmBest.objective}(${warmBest.sourceAlgorithmId})` : "-"}`
-        : "";
-    const rangeTag =
-      worstObj !== undefined
-        ? `（跨度=${best.objective}..${worstObj}，独立谱系=${this.distinctBasinCount()}，单盆地上限=${this.maxPerBasin}，校准半径=${(this.basinRadius * 100).toFixed(1)}%）`
-        : "";
-    const lines = [
-      `- **历史全局最优解**：\`${best.id}\` | 目标=\`${best.objective}\` | 来源=\`${best.sourceAlgorithmId}\`（${best.sourceAlgorithmName}, mode=${best.sourceMode}）| 发现于 \`${formatDurationSecs(best.elapsedWallSecs)}\` | 文件=\`${best.filePath}\``,
-      `- **解池状态**：在池 ${this.solutions.length}/${this.poolSize} 个解${rangeTag}${cwTag} | 累计验算 ${this.totalEvaluated} 次、入池 ${this.totalAdmitted} 次 | 平均距离=${(avgDist * 100).toFixed(1)}% | 距上次破纪录 \`${formatDurationSecs(stagnantSecs)}\` | 活跃目录=\`${this.activePoolDir}\``,
-    ];
-    const topList = this.solutions.slice(0, maxRows).map((s, idx) => {
-      const d =
-        idx === 0
-          ? "0.0%"
-          : `${(computeSolutionDistance(this.getSignature(best), this.getSignature(s)) * 100).toFixed(1)}%`;
-      return `  ${idx + 1}. \`${s.id}\` 目标=${s.objective}（距最优=${d}，来源=${s.sourceAlgorithmId}/${s.sourceMode}，@${formatDurationSecs(s.elapsedWallSecs)}）`;
-    });
-    if (topList.length > 0) lines.push("- **当前精英解池 Top 列表**：", ...topList);
-    return lines.join("\n");
+    return [
+      `实测前沿 ${this.frontier.length} 个点，活跃解池 ${this.size}/${this.poolSize}，上次扩展距今 ${formatDurationSecs(nowWallSecs - this.lastImprovedWallSecs)}。完整前沿见 ${this.poolPath} 的 frontier。`,
+      ...this.frontier.slice(-maxRows).map((s) => `${s.id}　${JSON.stringify(s.objectives)}　${s.filePath}`),
+    ].join("\n");
+  }
+
+  recommend(id: string, reason: string): void {
+    const point = this.frontier.find((p) => p.id === id);
+    if (!point || !reason.trim()) throw new Error("推荐必须指向当前前沿点并给出理由");
+    this.bestSolutionId = id;
+    this.recommendation = { id, reason };
+    this.syncChampionSolution(point);
+    this.save();
+  }
+
+  async recheck(): Promise<void> {
+    for (const p of this.frontier) {
+      const result = await scoreSolutionFile(this.problem, p.filePath);
+      if (!result.valid || !equalObjectives(result.objectives, p.objectives))
+        throw new Error(`前沿解复核失败：${p.id}`);
+    }
   }
 }
 
@@ -634,7 +606,7 @@ export function collectSolutionFilesFromSources(
       const poolState = readJsonIfExists<SolutionPoolState>(path.join(poolDir, "pool.json"));
       if (Array.isArray(poolState?.solutions)) {
         let found = false;
-        for (const rec of poolState.solutions) {
+        for (const rec of [...poolState.frontier, ...poolState.solutions]) {
           if (typeof rec?.filePath !== "string") continue;
           const file = localArtifact(poolDir, path.basename(rec.filePath));
           if (!file) continue;

@@ -1,6 +1,7 @@
 /** 单核运行工厂。正式评测与实战样本共同决定每个算法的冷、热派工及其独立时长。 */
 import fs from "node:fs";
 import path from "node:path";
+import { dominance, equalObjectives, type Objectives } from "./objectives.ts";
 import { compileRustSolver, runRustSolverSeed } from "./rust-runner.ts";
 import { scoreSolutionFile } from "./solution.ts";
 import type { SolutionPool } from "./solution-pool.ts";
@@ -35,16 +36,13 @@ interface Inputs {
   parent?: SolutionRecord;
   mate?: SolutionRecord;
   donors?: SolutionRecord[];
-  reference?: number;
 }
 
 interface PairedRun {
   inputs: Inputs;
-  objective: number;
+  objectives: Objectives;
   cost: number;
   level: number;
-  /** 冷启用同挡位独立试次的中位数。热启用本轮实际提供的最优亲本。 */
-  reference: number;
 }
 
 interface Arm {
@@ -57,6 +55,7 @@ interface Arm {
 }
 
 interface Algorithm {
+  preferredParentId?: string;
   id: string;
   name: string;
   role: FoundryAlgoRole;
@@ -70,13 +69,10 @@ interface Algorithm {
 
 interface Stats {
   runs: number;
-  valid: number;
   strict: number;
   admitted: number;
   records: number;
-  sum: number;
-  best: number | null;
-  productiveBest: number | null;
+
   cpu: number;
   factoryRuns: number;
   factoryCpu: number;
@@ -98,24 +94,14 @@ interface Choice {
 function emptyStats(): Stats {
   return {
     runs: 0,
-    valid: 0,
     strict: 0,
     admitted: 0,
     records: 0,
-    sum: 0,
-    best: null,
-    productiveBest: null,
+
     cpu: 0,
     factoryRuns: 0,
     factoryCpu: 0,
   };
-}
-
-function median(values: number[]): number | undefined {
-  if (!values.length) return undefined;
-  values.sort((a, b) => a - b);
-  const i = Math.floor(values.length / 2);
-  return values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2;
 }
 
 const modes = ["cold", "warm"] as const;
@@ -187,13 +173,6 @@ export class SolutionFoundry {
   private elapsed(): number {
     return Math.max(0, (Date.now() - this.startedAtMs) / 1000);
   }
-  private better(a: number, b: number): boolean {
-    return a < b;
-  }
-  private gain(before: number, after: number): number {
-    return Math.max(0, before - after);
-  }
-
   private refresh(): void {
     for (const t of this.trials.drain()) {
       let e = this.evidence.get(t.algorithmId);
@@ -217,19 +196,9 @@ export class SolutionFoundry {
         this.seq = Math.max(this.seq, t.seed - 10001);
         if (t.nextBudgetLevel !== undefined) e.lastLevel[t.mode] = t.nextBudgetLevel;
       }
-      if (t.objective !== null) {
-        s.valid++;
-        s.sum += t.objective;
-        if (s.best === null || this.better(t.objective, s.best)) s.best = t.objective;
-        const improved =
-          t.mode === "warm" && t.parentObjective !== undefined && this.better(t.objective, t.parentObjective);
-        if (improved) s.strict++;
-        if (
-          (improved || t.mode === "cold") &&
-          (s.productiveBest === null || this.better(t.objective, s.productiveBest))
-        ) {
-          s.productiveBest = t.objective;
-        }
+      if (t.objectives) {
+        if (t.parentObjectives && dominance(t.objectives, t.parentObjectives, this.problem.targets) < 0)
+          s.strict++;
       }
       if (t.admitted) s.admitted++;
       if (t.newBest) s.records++;
@@ -246,13 +215,13 @@ export class SolutionFoundry {
     codePath: string;
     role?: FoundryAlgoRole;
     supportsWarmStart?: boolean;
-    evalPrimaryMetric?: number | null;
-    evalScalingGain2x?: number | null;
+    preferredParentId?: string;
   }): Promise<boolean> {
     const existing = this.algorithms.get(opts.id);
     if (existing) {
       existing.name = opts.name || existing.name;
       existing.role = opts.role ?? existing.role;
+      existing.preferredParentId = opts.preferredParentId;
       return true;
     }
     if (!fs.existsSync(opts.codePath) || this.remainingWallSecs() <= 5) return false;
@@ -286,6 +255,7 @@ export class SolutionFoundry {
       mate: source.includes("--init-mate"),
       dir: source.includes("--init-dir"),
       warmFailures: 0,
+      preferredParentId: opts.preferredParentId,
       arms: { cold: arm("cold"), warm: arm("warm") },
     });
     if (this.running) this.pump();
@@ -336,22 +306,7 @@ export class SolutionFoundry {
     return this.stopAndWait(true);
   }
 
-  /** 冷启在相同墙钟档位比较同场样本。热启对照实际提供给求解器的最佳亲本。 */
-  private coldReferences(): Map<number, number> {
-    const buckets = new Map<number, number[]>();
-    for (const id of this.algorithms.keys()) {
-      for (const t of this.evidence.get(id)?.cold ?? []) {
-        if (t.objective === null) continue;
-        const level = levelOf(t.budgetSecs);
-        const scores = buckets.get(level) ?? [];
-        scores.push(t.objective);
-        buckets.set(level, scores);
-      }
-    }
-    return new Map([...buckets].map(([k, v]) => [k, median(v)!]));
-  }
-
-  private choose(refs: Map<number, number>): Choice | undefined {
+  private choose(): Choice | undefined {
     const options = [];
     const maxRate = { cold: 0, warm: 0 };
     const factory = { cold: 0, warm: 0 };
@@ -367,9 +322,14 @@ export class SolutionFoundry {
         let gain = 0;
         let cost = arm.pending * budgetLevelToSecs(arm.level) * this.threadsPerWorker;
         for (const t of e?.[mode] ?? []) {
-          const ref = mode === "cold" ? refs.get(levelOf(t.budgetSecs)) : t.parentObjective;
           cost += t.wallSecs * (t.threads ?? 1);
-          if (t.objective !== null && ref !== undefined) gain += this.gain(ref, t.objective);
+          if (
+            t.newBest ||
+            (t.objectives &&
+              t.parentObjectives &&
+              dominance(t.objectives, t.parentObjectives, this.problem.targets) < 0)
+          )
+            gain++;
         }
         const rate = cost > 0 ? gain / cost : 0;
         maxRate[mode] = Math.max(maxRate[mode], rate);
@@ -401,15 +361,15 @@ export class SolutionFoundry {
 
   private pump(): void {
     this.refresh();
-    const refs = this.coldReferences();
+
     while (
       this.running &&
       this.tasks.size < Math.floor(this.target / this.threadsPerWorker) &&
       this.remainingWallSecs() > 10
     ) {
-      const choice = this.choose(refs);
+      const choice = this.choose();
       if (!choice) break;
-      const task = this.dispatch(choice, refs).catch(async (error) => {
+      const task = this.dispatch(choice).catch(async (error) => {
         this.log(`  [工厂] ${choice.algo.id}：${String(error)}`);
         // 文件或数据库暂时不可用时，让出事件循环，以便截止与停止信号仍能送达。
         await Bun.sleep(100);
@@ -423,18 +383,20 @@ export class SolutionFoundry {
   }
 
   private inputsFor(algo: Algorithm, mode: TrialMode, seed: number): Inputs {
-    const input: Inputs = { seed, reference: this.pool.bestObjective ?? undefined };
+    const input: Inputs = { seed };
     if (mode === "cold") return input;
     // 轮换选用最优、锦标赛、不同结构的亲本，避免长程热启反复从同一解出发。
     const strategies = ["best", "tournament", "diverse"] as const;
     input.parent =
-      this.pool.sampleForWarmStart(strategies[seed % strategies.length], this.sprint) ?? undefined;
+      this.pool.frontier.find((p) => p.id === algo.preferredParentId) ??
+      this.pool.sampleForWarmStart(strategies[seed % strategies.length], this.sprint) ??
+      undefined;
     if (input.parent && algo.mate) input.mate = this.pool.sampleDistinctMate(input.parent.id) ?? undefined;
     if (algo.dir && this.pool.size > 1) input.donors = [...this.pool.solutions];
     return input;
   }
 
-  private async dispatch(choice: Choice, refs: Map<number, number>): Promise<void> {
+  private async dispatch(choice: Choice): Promise<void> {
     const { algo, arm, mode } = choice;
     const maxLevel = secsToMaxBudgetLevel(this.remainingWallSecs() - 3, -3, 10);
     const n = [...(this.evidence.get(algo.id)?.levels.values() ?? [])].reduce(
@@ -455,13 +417,6 @@ export class SolutionFoundry {
     }
     const serial = ++this.seq;
     const input = probe?.inputs ?? this.inputsFor(algo, mode, 10001 + serial);
-    const parents = [input.parent, input.mate, ...(input.donors ?? [])].filter(
-      (p): p is SolutionRecord => p !== undefined,
-    );
-    const parentObjective = parents.reduce<number | undefined>(
-      (b, p) => (b === undefined || this.better(p.objective, b) ? p.objective : b),
-      undefined,
-    );
     const waiter = new AbortController();
     const signal = AbortSignal.any([this.abort.signal, waiter.signal]);
     this.waiting.add(waiter);
@@ -481,9 +436,8 @@ export class SolutionFoundry {
       mateId: input.mate?.id,
       donorIds: input.donors?.map((s) => s.id),
       comparisonBudgetSecs: probe ? budgetLevelToSecs(probe.level) : undefined,
-      parentObjective,
-      referenceObjective: input.reference,
-      objective: null,
+      parentObjectives: input.parent?.objectives,
+      objectives: null,
       status: "failed",
     };
     const workDir = path.join(this.runsDir, `w${process.pid}_${serial}`);
@@ -535,17 +489,17 @@ export class SolutionFoundry {
             return;
           }
           const scored = await scoreSolutionFile(this.problem, run.outputPath);
-          if (!scored.valid || typeof scored.objective !== "number" || !Number.isFinite(scored.objective)) {
+          if (!scored.valid) {
             trial.status = "invalid";
             trial.error = scored.error;
             return;
           }
           if (mode === "warm") algo.warmFailures = 0;
-          trial.objective = scored.objective;
+          trial.objectives = scored.objectives;
           trial.status = "valid";
           const adm = this.pool.admit({
             solutionPath: run.outputPath,
-            objective: scored.objective,
+            objectives: scored.objectives,
             metrics: scored.metrics ?? {},
             sourceAlgorithmId: algo.id,
             sourceAlgorithmName: algo.name,
@@ -558,18 +512,13 @@ export class SolutionFoundry {
           trial.newBest = adm.isNewBest;
           if (adm.isNewBest)
             this.log(
-              `  ★ [新历史最优解] ${scored.objective} | ${algo.id} ${mode} ${formatBudgetLevel(level)}`,
+              `  ★ [前沿扩展] ${JSON.stringify(scored.objectives)} | ${algo.id} ${mode} ${formatBudgetLevel(level)}`,
             );
-          const ref = parentObjective ?? refs.get(level) ?? input.reference ?? scored.objective;
           const cost = Math.max(0.001, trial.wallSecs * this.threadsPerWorker);
           if (probe) {
-            const oldRate = this.gain(probe.reference, probe.objective) / probe.cost;
-            const rate = this.gain(probe.reference, scored.objective) / cost;
             if (
-              rate > oldRate ||
-              (rate === oldRate &&
-                (this.better(scored.objective, probe.objective) ||
-                  (scored.objective === probe.objective && level < arm.level)))
+              dominance(scored.objectives, probe.objectives, this.problem.targets) < 0 ||
+              (equalObjectives(scored.objectives, probe.objectives) && cost < probe.cost)
             ) {
               arm.level = level;
               this.log(`  [工厂同种子时长对照] ${algo.id} ${mode} 主挡位 ${formatBudgetLevel(level)}`);
@@ -578,7 +527,7 @@ export class SolutionFoundry {
             trial.nextBudgetLevel = arm.level;
             arm.anchor = undefined;
           } else if (level === arm.level) {
-            arm.anchor = { inputs: input, level, objective: scored.objective, cost, reference: ref };
+            arm.anchor = { inputs: input, level, objectives: scored.objectives, cost };
           }
         },
         { threads: this.threadsPerWorker, signal },
@@ -628,7 +577,7 @@ export class SolutionFoundry {
         longRuns: 0,
         admitted: 0,
         bestImprovements: 0,
-        bestObjective: null,
+        frontierSize: this.pool.frontier.filter((p) => p.sourceAlgorithmId === a.id).length,
         totalCpuSecs: 0,
         currentLevel: Math.max(a.arms.cold.level, a.arms.warm.level),
         coldLevel: a.arms.cold.level,
@@ -637,19 +586,11 @@ export class SolutionFoundry {
       };
       for (const [level, p] of this.evidence.get(a.id)?.levels ?? []) {
         const { cold, warm } = p;
-        const bests = [cold.best, warm.productiveBest].filter((v): v is number => v !== null);
-        const best = bests.reduce<number | null>((b, v) => (b === null || this.better(v, b) ? v : b), null);
-        const valid = cold.valid + warm.valid;
         const runs = cold.runs + warm.runs;
         stat.levelCurve![`R${level}`] = {
           runs,
-          best,
-          mean: valid ? (cold.sum + warm.sum) / valid : null,
           coldRuns: cold.runs,
-          coldBest: cold.best,
-          coldMean: cold.valid ? cold.sum / cold.valid : null,
           warmRuns: warm.runs,
-          warmBest: warm.productiveBest,
           warmImps: warm.strict,
         };
         stat.runs += runs;
@@ -660,8 +601,6 @@ export class SolutionFoundry {
         stat.admitted += cold.admitted + warm.admitted;
         stat.bestImprovements += cold.records + warm.records;
         stat.totalCpuSecs += cold.cpu + warm.cpu;
-        if (best !== null && (stat.bestObjective === null || this.better(best, stat.bestObjective)))
-          stat.bestObjective = best;
       }
       algorithms.push(stat);
     }
@@ -670,7 +609,7 @@ export class SolutionFoundry {
       totalWorkersRuns,
       totalCpuSecs,
       wallElapsedSecs: this.elapsed(),
-      bestObjective: this.pool.bestObjective,
+      frontierSize: this.pool.frontier.length,
       bestSolutionPath: this.pool.bestSolution()?.filePath ?? null,
       algorithms,
     };
@@ -683,7 +622,7 @@ export class SolutionFoundry {
     ];
     for (const a of s.algorithms.slice(0, maxRows)) {
       lines.push(
-        `- ${a.id}（${a.name}）：正式与工厂合计，冷 ${a.coldRuns} / 热 ${a.warmRuns}，热改 ${a.warmImprovements}，破纪录 ${a.bestImprovements}，独立最优 ${a.bestObjective ?? "—"}，冷/热主挡 ${formatBudgetLevel(a.coldLevel!)}/${formatBudgetLevel(a.warmLevel!)}。`,
+        `- ${a.id}（${a.name}）：正式与工厂合计，冷 ${a.coldRuns} / 热 ${a.warmRuns}，热改 ${a.warmImprovements}，破纪录 ${a.bestImprovements}，在前沿 ${a.frontierSize} 个点，冷/热主挡 ${formatBudgetLevel(a.coldLevel!)}/${formatBudgetLevel(a.warmLevel!)}。`,
       );
     }
     return lines.join("\n");

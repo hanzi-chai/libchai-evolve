@@ -1,6 +1,6 @@
 /**
  * 通用单文件 Rust 求解器编译器与严格单核墙钟执行器（异步非阻塞、零模板壳）：
- * - 在独立临时目录中直接调用 `rustc` 编译单个完整候选求解器文件，零 Cargo 锁竞争；
+ * - Cargo 缓存统一的 JSON 依赖，rustc 在各自的临时目录并行编译单文件候选；
  * - 统一执行外部墙钟计时与硬超时强杀，不依赖求解器自报耗时；`--meta` 遥测文件为可选。
  */
 
@@ -16,7 +16,7 @@ export interface SolverMeta {
   iterations?: number;
   moves_evaluated?: number;
   reported_collisions?: number;
-  reported_objective?: number;
+  reported_objectives?: Record<string, number>;
   trajectory?: Array<[number, number]>;
   [key: string]: unknown;
 }
@@ -93,10 +93,61 @@ export async function compileRustSolver(opts: {
   const compileTimeoutSecs = opts.compileTimeoutSecs ?? 60;
 
   const t0 = performance.now();
+  const manifest = path.join(import.meta.dir, "solver-deps", "Cargo.toml");
+  const targetDir = path.join(
+    os.tmpdir(),
+    `libchai-evolve-rust-${process.getuid?.() ?? os.userInfo().username}`,
+  );
+  const cargo = path.join(path.dirname(rustc), process.platform === "win32" ? "cargo.exe" : "cargo");
+  const deps = await runSubprocess({
+    cmd: [
+      fs.existsSync(cargo) ? cargo : "cargo",
+      "build",
+      "--manifest-path",
+      manifest,
+      "--release",
+      "--locked",
+      "--jobs",
+      "1",
+      "--target-dir",
+      targetDir,
+      "--message-format=json-render-diagnostics",
+    ],
+    cwd: opts.workDir,
+    env: { ...process.env, RUSTC: rustc },
+    timeoutSecs: compileTimeoutSecs,
+    signal: opts.signal,
+  });
+  const libs = new Map<string, string>();
+  if (deps.code === 0) {
+    for (const line of deps.stdout.trim().split("\n").filter(Boolean)) {
+      const artifact = JSON.parse(line);
+      if (artifact.reason !== "compiler-artifact" || !["serde", "serde_json"].includes(artifact.target.name))
+        continue;
+      const lib = artifact.filenames.find((file: string) => file.endsWith(".rlib"));
+      if (lib) libs.set(artifact.target.name, lib);
+    }
+  }
+  if (libs.size !== 2) {
+    const message = deps.aborted ? "编译被取消" : deps.timedOut ? "预编译超时" : deps.stderr.trim();
+    return {
+      ok: false,
+      binPath: null,
+      compileSecs: (performance.now() - t0) / 1000,
+      message: `准备 Rust JSON 依赖失败：${message}`,
+    };
+  }
+  const libraryArgs = [...libs].flatMap(([name, file]) => [
+    "--extern",
+    `${name}=${file}`,
+    "-L",
+    `dependency=${path.dirname(file)}`,
+  ]);
   const proc = await runSubprocess({
     cmd: [
       rustc,
       "--edition=2021",
+      ...libraryArgs,
       "-C",
       "opt-level=3",
       "-C",
@@ -110,7 +161,7 @@ export async function compileRustSolver(opts: {
       binPath,
     ],
     cwd: opts.workDir,
-    timeoutSecs: compileTimeoutSecs,
+    timeoutSecs: Math.max(0.01, compileTimeoutSecs - (performance.now() - t0) / 1000),
     signal: opts.signal,
   });
   const compileSecs = (performance.now() - t0) / 1000;

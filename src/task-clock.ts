@@ -104,11 +104,11 @@ if (typeof rec.runStartedAtMs === "number" && typeof rec.runDeadlineAtMs === "nu
 }
 
 const pool = readJson(path.join(runDir, "solutions", "pool.json"));
-if (pool && typeof pool.bestObjective === "number") {
+if (Array.isArray(pool?.frontier)) {
   const sols = Array.isArray(pool.solutions) ? pool.solutions.length : 0;
   const cap = Number(pool.poolSize ?? sols);
   const evals = Number(pool.totalEvaluated ?? 0);
-  lines.push(\`- 实时全局解池: 当前最优=\${pool.bestObjective} | 在池 \${sols}/\${cap} | 累计官方验算 \${evals} 次\`);
+  lines.push(\`- 实时全局解池: 前沿点数=\${pool.frontier.length} | 在池 \${sols}/\${cap} | 累计官方验算 \${evals} 次\`);
 }
 
 console.log(lines.join("\\n"));
