@@ -25,7 +25,9 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 
 ## 2. 输入数据与输出解格式
 
-### 输入数据（`--data-dir` 目录下，UTF-8）
+### 输入数据（UTF-8）
+
+从 `--problem-dir` 指定的问题目录下的 `data/` 子目录读取以下文件。
 
 - `固定字根.txt`：TSV，每行 `<字根>\t<a-z>`。
 - `动态字根.txt`：每行一个动态字根。
@@ -43,7 +45,7 @@ $$\min_{\phi|_D \in \Sigma^D} \; J(\phi) = \sum_{w \in \Sigma^2 \cup \Sigma^3} \
 - **统一命令行协议**：框架编译 `solver.rs` 后，按以下参数调用生成的可执行文件：
 
   ```bash
-  <solver> --data-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <solution.json> [--meta <meta.json>] [--init <init_solution.json>]
+  <solver> --problem-dir <dir> --time-budget <secs> --seed <u64> --threads 1 --output <solution.json> [--meta <meta.json>] [--init <init_solution.json>]
   ```
 
   - `--output`（必填）：写出最终动态字根映射文件。

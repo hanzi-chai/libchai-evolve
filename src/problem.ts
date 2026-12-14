@@ -88,7 +88,6 @@ export async function loadProblem(problemRef: string, targetSpec?: string): Prom
     problemDir: dir,
     descriptionPath,
     scorerPath,
-    dataDir: path.join(dir, "data"),
     candidateFilename: "solver.rs",
     evaluate,
     targets: targetSpec === undefined ? [] : parseTargets(targetSpec),

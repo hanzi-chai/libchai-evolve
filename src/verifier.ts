@@ -250,7 +250,7 @@ export async function verifyCandidate(opts: {
       try {
         const run = await runRustSolverSeed({
           binPath,
-          dataDir: problem.dataDir,
+          problemDir: problem.problemDir,
           seed: job.seed,
           timeBudget: budget,
           threads,

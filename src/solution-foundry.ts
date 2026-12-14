@@ -466,7 +466,7 @@ export class SolutionFoundry {
           startMs = Date.now();
           const run = await runRustSolverSeed({
             binPath: algo.bin,
-            dataDir: this.problem.dataDir,
+            problemDir: this.problem.problemDir,
             timeBudget: trial.budgetSecs,
             threads: this.threadsPerWorker,
             seed: input.seed,

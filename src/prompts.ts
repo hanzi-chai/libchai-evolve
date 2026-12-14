@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { GenerationProgressEval, IslandDB } from "./archive.ts";
 import { renderSelfTestCommand, SELF_TEST_SEEDS } from "./problem.ts";
-import type { Individual, IslandSpec, SynthesisSpec } from "./types.ts";
+import type { Individual, IslandSpec, ProblemConfig, SynthesisSpec } from "./types.ts";
 import { formatBudgetLevel, formatDurationSecs, secsToNearestBudgetLevel } from "./utils.ts";
 
 /** solution 模式传给提示词的实时全局解池与多核工厂上下文 */
@@ -231,14 +231,10 @@ function formatLiveClockSection(checkTimeCmd?: string, stageBudgetSecs?: number)
   return `\n## 节奏与倒计时\n- ${parts.join(" ")}\n`;
 }
 
-function describeProblemFiles(problem: {
-  descriptionPath: string;
-  scorerPath: string;
-  dataDir: string;
-}): string {
+function describeProblemFiles(problem: ProblemConfig): string {
   return `- 问题说明：\`${problem.descriptionPath}\`
 - 评分器：\`${problem.scorerPath}\`
-- 输入数据目录：\`${problem.dataDir}\``;
+- 问题目录（\`--problem-dir\`）：\`${problem.problemDir}\`，按问题说明读取所需数据。`;
 }
 
 /** 阶段 0A：Scout Agent（自主问题侦察、自建诊断工具、初始化动态岛屿） */
@@ -318,7 +314,7 @@ ${contextMd}
 
 ## 硬边界与验收
 - **唯一可写目标**：\`${candidatePath}\`（严禁改动 \`${problem.problemDir}\`）。
-- **求解器协议**：编写单文件 Rust 程序，可直接使用 serde_json 和 serde 派生宏。接受 \`--data-dir <dir>\`、\`--time-budget <秒>\`、\`--seed <u64>\`、\`--threads 1\`、\`--output <文件>\` 和 \`--meta <文件>\`。按问题说明写出 UTF-8 JSON 解，并在预算内结束进程。
+- **求解器协议**：编写单文件 Rust 程序，可直接使用 serde_json 和 serde 派生宏。接受 \`--problem-dir <dir>\`、\`--time-budget <秒>\`、\`--seed <u64>\`、\`--threads 1\`、\`--output <文件>\` 和 \`--meta <文件>\`。按问题说明写出 UTF-8 JSON 解，并在预算内结束进程。
 - **诚实遥测（\`--meta\`）**：\`moves_evaluated\` 严格计数候选解/邻域步评估次数（勿累加内层约束循环），同步上报 \`iterations\` 与 \`trajectory\`。${warmReq}
 - **验证命令**（\`verify --time-budget\` 按以 1 分钟为零点的 2 进制对数 \`k\` 指定，\`60*2^k\` 秒：\`-3=7.5s, -2=15s, -1=30s, 0=1m, 1=2m\`，支持逗号分隔多时长如 \`-3,-2,-1\`）：
 \`\`\`bash

@@ -99,10 +99,11 @@ npx libchai-evolve solve ./problems/my-problem --from-run ./results/my-problem/f
 问题可以位于任意目录，用 `-p ./路径` 传入。放在当前项目的 `problems/<名称>/` 下时，也可用目录名运行或通过 `list-problems` 发现。
 
 - `PROBLEM.md` 描述决策变量、约束、目标、数据和解格式。第一条一级标题用作 CLI 显示名称。
-- `score.ts` 必须默认导出 `evaluate(solution: Solution)`，也可以提供命名导出供其他调用方使用。框架只调用默认导出。用 `import type { Solution } from "libchai-evolve"` 引入类型。框架读取 UTF-8 JSON 并传入解析后的解。评分器从模块相邻的 `data/` 加载冻结数据，可在模块内缓存。
+- `score.ts` 必须默认导出 `evaluate(solution: Solution)`，也可以提供命名导出供其他调用方使用。框架只调用默认导出。用 `import type { Solution } from "libchai-evolve"` 引入类型。框架读取 UTF-8 JSON 并传入解析后的解。评分器自行读取冻结数据，可在模块内缓存。
+- 框架用 `--problem-dir` 将问题目录的绝对路径传给求解器。需要外部输入时，在 `PROBLEM.md` 中写明相对于问题目录的路径和格式，求解器和评分器各自读取相同的输入。
 - 评分器独立核验约束，返回 `{ valid: true, objectives, metrics? }` 或 `{ valid: false, error }`。目标对象至少包含一个有限数值，同一问题的解使用相同的目标名。仅用于观察的数值放在 `metrics` 中。
 
-Scout 根据问题内容自主规划岛屿。Agent 在运行目录中编写单文件 `solver.rs`，并自行建立诊断和研究笔记。求解器接受 `--data-dir`、`--time-budget`（秒）、`--seed`、`--threads 1`、`--output`、`--meta`，热启动接受 `--init`。输出和热启动解均使用 JSON。在源码仓库中也可用 `bun src/cli.ts` 运行相同的 CLI。
+Scout 根据问题内容自主规划岛屿。Agent 在运行目录中编写单文件 `solver.rs`，并自行建立诊断和研究笔记。求解器接受 `--problem-dir`、`--time-budget`（秒）、`--seed`、`--threads 1`、`--output`、`--meta`，热启动接受 `--init`。输出和热启动解均使用 JSON。在源码仓库中也可用 `bun src/cli.ts` 运行相同的 CLI。
 
 ### 可直接交给 Agent 的接入提示词
 
@@ -112,8 +113,8 @@ Scout 根据问题内容自主规划岛屿。Agent 在运行目录中编写单�
 请把当前项目中的【问题名、相关文件或问题说明】接入 libchai-evolve。
 
 1. 先阅读项目里的问题说明、数据和现有验算逻辑，确认决策变量、解格式、硬约束和目标公式。如果项目资料无法确定会影响评分的规则，列出具体缺口并向我确认。
-2. 在当前项目准备 problems/<问题名>/。PROBLEM.md 写清数据、UTF-8 JSON 解格式、硬约束与目标。把评分所需的冻结输入放进 data/。求解器、搜索策略和岛屿方案由演化阶段自行探索。问题目录无需 problem.json。
-3. 在 score.ts 中从 libchai-evolve 导入 Solution 类型，默认导出 evaluate(solution: Solution)。框架会把解析好的 JSON 解交给它。评分器读取 data/ 中的冻结输入，独立核验全部硬约束并重算目标。有效解返回 { valid: true, objectives, metrics? }。objectives 为以目标名为键、有限数值为值的对象。非法解返回 { valid: false, error }。
+2. 在当前项目准备 problems/<问题名>/。PROBLEM.md 写清数据、UTF-8 JSON 解格式、硬约束与目标。如果需要外部数据，写明相对于 --problem-dir 的路径和读取方式。求解器、搜索策略和岛屿方案由演化阶段自行探索。问题目录无需 problem.json。
+3. 在 score.ts 中从 libchai-evolve 导入 Solution 类型，默认导出 evaluate(solution: Solution)。框架会把解析好的 JSON 解交给它。评分器自行读取所需数据，独立核验全部硬约束并重算目标。有效解返回 { valid: true, objectives, metrics? }。objectives 为以目标名为键、有限数值为值的对象。非法解返回 { valid: false, error }。
 4. 用 npx --no-install libchai-evolve list-problems 确认发现问题，再用 npx --no-install libchai-evolve score <问题目录> <解文件> 验一个已知合法解和一个违反硬约束的解。按需要加上 --targets 指定原始指标、方向与参考值。没有现成样例时，在临时目录用可手算的小样例核对。若原项目已有独立验算器，再对照同一份解的得分。
 5. 交付问题目录路径、实际验证结果，以及一条带 -p、--cores、--wall-budget 和 --agent 的可运行演化命令。此提示词的交付范围是接入和验算。
 ```

@@ -185,11 +185,11 @@ export async function compileRustSolver(opts: {
 
 /**
  * 按统一 CLI 协议以指定随机种子与外部墙钟预算运行已编译的求解器二进制。
- * 协议参数：--data-dir <dir> --time-budget <sec> --seed <u64> --threads <N> --output <file> [--meta <json>] [--init <file>] [--init-mate <file>] [--init-dir <dir>]
+ * 协议参数：--problem-dir <dir> --time-budget <sec> --seed <u64> --threads <N> --output <file> [--meta <json>] [--init <file>] [--init-mate <file>] [--init-dir <dir>]
  */
 export async function runRustSolverSeed(opts: {
   binPath: string;
-  dataDir: string;
+  problemDir: string;
   timeBudget: number;
   seed: number;
   threads?: number;
@@ -205,8 +205,8 @@ export async function runRustSolverSeed(opts: {
   const hardTimeoutSecs = opts.timeBudget + 3.0;
 
   const cliArgs = [
-    "--data-dir",
-    opts.dataDir,
+    "--problem-dir",
+    opts.problemDir,
     "--time-budget",
     opts.timeBudget.toFixed(3),
     "--seed",

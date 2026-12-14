@@ -40,7 +40,6 @@ export interface ProblemConfig {
   problemDir: string;
   descriptionPath: string;
   scorerPath: string;
-  dataDir: string;
   candidateFilename: string;
   targets: Target[];
   evaluate: EvaluateSolution;
